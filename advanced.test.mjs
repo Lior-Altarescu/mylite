@@ -1,4 +1,4 @@
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 const references = JSON.parse(
@@ -7,7 +7,7 @@ const references = JSON.parse(
 for (const version of ["9.7", "26.7", "26.10"]) {
   const ref = references[version];
   for (const ddl of [ref.original, ref.generated]) {
-    const db = new MyLite({ version });
+    const db = new MyLiteDB({ version });
     db.exec(ddl);
     for (const [i, sql] of ref.inventory.entries()) {
       const key = (row) => JSON.stringify(row, Object.keys(row).sort());
@@ -16,7 +16,7 @@ for (const version of ["9.7", "26.7", "26.10"]) {
     }
     db.close();
   }
-  const db = new MyLite({ version });
+  const db = new MyLiteDB({ version });
   for (const expected of ref.keyRows) {
     const values = expected
       .flat()

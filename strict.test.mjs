@@ -1,8 +1,8 @@
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 for (const version of ["9.7", "26.7", "26.10"]) {
-  const db = new MyLite({ version });
+  const db = new MyLiteDB({ version });
   const { sql, accepted } = JSON.parse(
     readFileSync(new URL("./strict-" + version + ".json", import.meta.url)),
   );
@@ -29,7 +29,7 @@ for (const version of ["9.7", "26.7", "26.10"]) {
   assert.equal(gaps.length, 0);
   db.close();
 }
-const db = new MyLite();
+const db = new MyLiteDB();
 db.exec(
   "CREATE TABLE values_test(a INT,b INT DEFAULT(a*2), c INT GENERATED ALWAYS AS (a DIV 2), d INT AS (CASE WHEN a>0 THEN a ELSE 0 END), e DECIMAL(10,2) AS (ROUND(a/3,2))); INSERT INTO values_test(a) VALUES(11),(-11)",
 );

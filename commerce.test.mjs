@@ -1,4 +1,4 @@
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 for (const version of ["9.7", "26.7", "26.10"]) {
@@ -7,7 +7,7 @@ for (const version of ["9.7", "26.7", "26.10"]) {
   );
   assert.equal(cases.length, 2);
   for (const { sql, output } of cases) {
-    const db = new MyLite({ version });
+    const db = new MyLiteDB({ version });
     const actual = db
       .exec(sql, { rowMode: "array" })
       .flatMap((set) => set.rows ?? [])

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 for (const version of ["9.7", "26.7", "26.10"]) {
-  const db = new MyLite({ version });
+  const db = new MyLiteDB({ version });
   const sql = (s) => db.query(s);
   const scalar = (s) => db.query(s, [], { rowMode: "array" }).rows[0][0];
   db.exec(
@@ -32,7 +32,7 @@ for (const version of ["9.7", "26.7", "26.10"]) {
     ),
     "SPATIAL",
   );
-  const restored = new MyLite({ version });
+  const restored = new MyLiteDB({ version });
   restored.query(sql("SHOW CREATE TABLE geo_change").rows[0]["Create Table"]);
   restored.query("INSERT INTO geo_change VALUES (POINT(2,3))");
   assert.deepEqual(restored.query("SELECT * FROM geo_change").rows, [

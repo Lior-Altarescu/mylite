@@ -1,12 +1,12 @@
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const reference = JSON.parse(
   readFileSync(new URL("./reference.json", import.meta.url)),
 );
-assert.throws(() => new MyLite({ version: "5.7" }));
+assert.throws(() => new MyLiteDB({ version: "5.7" }));
 for (const [version, server] of Object.entries(reference.servers)) {
-  const db = new MyLite({ version });
+  const db = new MyLiteDB({ version });
   db.exec(reference.fixture);
   assert.deepEqual(db.query("SHOW TABLES").rows, []);
   const result = db

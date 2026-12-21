@@ -1,6 +1,6 @@
 // Shared by Node and the browser example.
-export function scenario(MyLite) {
-  const db = new MyLite();
+export function scenario(MyLiteDB) {
+  const db = new MyLiteDB();
   let branch;
   try {
     db.query('CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL)');

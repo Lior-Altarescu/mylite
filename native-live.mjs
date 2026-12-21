@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 const { default: mysql } = await import(process.argv[3] ?? "mysql2/promise");
 async function compare(version) {
   let database = "mylite_" + randomUUID().replaceAll("-", "");
@@ -12,7 +12,7 @@ async function compare(version) {
     multipleStatements: true,
   };
   const server = await mysql.createConnection(config);
-  let db = new MyLite({ version: version.slice(0, version.lastIndexOf(".")) });
+  let db = new MyLiteDB({ version: version.slice(0, version.lastIndexOf(".")) });
   let checks = 0;
   async function run(sql, local = db, remote = server) {
     const [expected] = await remote.query(sql);
@@ -167,7 +167,7 @@ async function compare(version) {
       await server.query("CREATE DATABASE " + database);
       await server.query("USE " + database);
       db.close();
-      db = new MyLite({ version: profile });
+      db = new MyLiteDB({ version: profile });
     }
     async function acceptance(sql) {
       let error;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 const { default: mysql } = await import(resolve(process.argv[3]));
 const phases = {
   31: [
@@ -221,7 +221,7 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
     flags: "-IGNORE_SPACE,-FOUND_ROWS",
   });
   const schema = "changes_" + process.pid;
-  const db = new MyLite({ version: v.slice(0, v.lastIndexOf(".")) });
+  const db = new MyLiteDB({ version: v.slice(0, v.lastIndexOf(".")) });
   await conn.query("CREATE DATABASE " + schema);
   try {
     await conn.query("USE " + schema);

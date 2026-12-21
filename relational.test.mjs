@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { MyLite } from './index.mjs';
+import { MyLiteDB } from './index.mjs';
 
 const teams = 'CREATE TABLE teams (id INT PRIMARY KEY, name VARCHAR(24) NOT NULL UNIQUE)';
 const people = `CREATE TABLE people (
@@ -36,7 +36,7 @@ const statements = [
   ["INSERT INTO people (email) VALUES ('a')"], ['SELECT * FROM people']
 ];
 
-const db = new MyLite();
+const db = new MyLiteDB();
 const compare = process.argv.includes('--compare');
 const ref = compare ? await (await import('mysql-wasm')).MySQL.create() : null;
 const results = [];
@@ -71,7 +71,7 @@ try {
   await ref?.close();
 }
 
-const root = new MyLite();
+const root = new MyLiteDB();
 root.query(people);
 root.query(seed);
 root.query('CREATE INDEX by_team ON people (team_id)');

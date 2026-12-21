@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { MyLite } from './index.mjs';
+import { MyLiteDB } from './index.mjs';
 
-const db = new MyLite();
+const db = new MyLiteDB();
 const query = sql => db.query(sql);
 const read = 'SELECT * FROM ledger ORDER BY id';
 const ref = process.argv.includes('--compare') ? await (await import('mysql-wasm')).MySQL.create() : null;

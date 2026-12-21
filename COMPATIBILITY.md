@@ -60,7 +60,7 @@ The generator now copies rows into a second table using INSERT SELECT, mutates b
 
 ## Phases 37–42
 
-[mylitedb v0.1.0-rc.3](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3) runs the same Rust implementation in Node, the browser and the local socket server. Fresh standalone reference servers ran in disposable directories with networking disabled. See [live output](live-results.txt), the [comparison runner](changes-live.mjs) and [native regression tests](tests/session_program.rs).
+[mylitedb v0.1.0-rc.3](https://github.com/Lior-Altarescu/mylitedb/releases/tag/v0.1.0-rc.3) runs the same Rust implementation in Node, the browser and the local socket server. Fresh standalone reference servers ran in disposable directories with networking disabled. See [live output](live-results.txt), the [comparison runner](changes-live.mjs) and [native regression tests](tests/session_program.rs).
 
 | Phase and behavior | 9.7.4 | 26.7.0 | 26.10.0 |
 | --- | ---: | ---: | ---: |
@@ -86,7 +86,7 @@ All earlier comparison groups ran again, including the 92 SQL cases from rc.2, 1
 
 ## Phases 31–36
 
-[mylitedb v0.1.0-rc.2](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2) passed these checks against fresh standalone MySQL servers. The engine and socket server run in Rust. Node drives the comparisons. The test run used no Docker. [View the live results](live-results.txt).
+[mylitedb v0.1.0-rc.2](https://github.com/Lior-Altarescu/mylitedb/releases/tag/v0.1.0-rc.2) passed these checks against fresh standalone MySQL servers. The engine and socket server run in Rust. Node drives the comparisons. The test run used no Docker. [View the live results](live-results.txt).
 
 | [SQL comparisons](changes-live.mjs) | 9.7.4 | 26.7.0 | 26.10.0 |
 | --- | ---: | ---: | ---: |

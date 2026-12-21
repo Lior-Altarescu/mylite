@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { MyLite } from 'mylitedb';
+import { MyLiteDB } from 'mylitedb';
 
 const script = fileURLToPath(new URL('./examples/run-file.mjs', import.meta.url));
 const file = fileURLToPath(new URL('./examples/stock.sql', import.meta.url));
@@ -11,7 +11,7 @@ for (const args of [[], [file]]) {
   const output = execFileSync(process.execPath, [script, ...args], { encoding: 'utf8' });
   assert.deepEqual(JSON.parse(output), expected);
 }
-const db = new MyLite();
+const db = new MyLiteDB();
 try {
   const results = db.exec(readFileSync(file, 'utf8'));
   assert.equal(results.length, 2);

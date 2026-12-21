@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises';
-import { MyLite } from 'mylitedb';
+import { MyLiteDB } from 'mylitedb';
 
 const file = process.argv[2] ?? new URL('./stock.sql', import.meta.url);
 const sql = await readFile(file, 'utf8');
-const db = new MyLite();
+const db = new MyLiteDB();
 try {
   db.exec(sql);
   db.query('UPDATE stock SET qty = qty - ? WHERE sku = ?', [2, 'pen']);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { MyLite } from './index.mjs';
-const db = new MyLite();
+import { MyLiteDB } from './index.mjs';
+const db = new MyLiteDB();
 const ddl='CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(8) NOT NULL)';
 const insert='INSERT INTO users (name) VALUES (?)';
 const read='SELECT * FROM users WHERE id = ?';
@@ -27,7 +27,7 @@ for(const [branch,name] of [[nested,'Ada'],[b,'Ben'],[db,'Mina']]){
 console.log('Isolation, atomic inserts and unsupported SQL checks passed');
 if(process.argv.includes('--compare')){
   const {MySQL}=await import('mysql-wasm');
-  const ref=await MySQL.create(), local=new MyLite();
+  const ref=await MySQL.create(), local=new MyLiteDB();
   try {
     for(const [sql,args] of [[ddl,[]],[insert,["O'Brien"]],[insert+', (?)',['Ada','李']],[read,[1]],[read,[4]],['SELECT * FROM users',[]]]){
       const actual=local.query(sql,args), expected=await ref.query(sql,args);

@@ -1,4 +1,4 @@
-import type { MyLite } from "./index.mjs";
+import type { MyLiteDB } from "./index.mjs";
 import type init from "./web/mylite.js";
 export type {
   Version,
@@ -10,6 +10,6 @@ export type {
   SqlError,
   PreparedStatement,
 } from "./index.mjs";
-export declare function initMyLite(
+export declare function initMyLiteDB(
   options?: Parameters<typeof init>[0],
-): Promise<typeof MyLite>;
+): Promise<typeof MyLiteDB>;

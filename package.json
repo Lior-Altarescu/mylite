@@ -1,6 +1,6 @@
 {
   "name": "mylitedb",
-  "version": "0.1.0-rc.5",
+  "version": "0.1.0-rc.6",
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",
   "exports": {
@@ -40,10 +40,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Lior-Altarescu/mylite.git"
+    "url": "git+https://github.com/Lior-Altarescu/mylitedb.git"
   },
-  "homepage": "https://github.com/Lior-Altarescu/mylite#readme",
-  "bugs": "https://github.com/Lior-Altarescu/mylite/issues",
+  "homepage": "https://github.com/Lior-Altarescu/mylitedb#readme",
+  "bugs": "https://github.com/Lior-Altarescu/mylitedb/issues",
   "keywords": [
     "mysql",
     "in-memory",

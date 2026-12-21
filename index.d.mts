@@ -23,10 +23,10 @@ export interface PreparedStatement {
   ): Result<M>;
   close(): void;
 }
-export declare class MyLite {
+export declare class MyLiteDB {
   constructor(options?: { version?: Version });
-  session(): MyLite;
-  fork(): MyLite;
+  session(): MyLiteDB;
+  fork(): MyLiteDB;
   prepare(sql: string): PreparedStatement;
   query<M extends RowMode = "object">(
     sql: string,
