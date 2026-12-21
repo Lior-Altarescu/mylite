@@ -211,7 +211,7 @@ const phases = {
     "SELECT TIMESTAMPDIFF(MINUTE,started,ended),DAYNAME(started) FROM timesheet",
   ],
 };
-for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
+for (const v of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
   const conn = await mysql.createConnection({
     socketPath: process.argv[2] + "/" + v + ".s",
     user: "root",

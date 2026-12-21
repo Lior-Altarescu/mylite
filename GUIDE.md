@@ -98,11 +98,62 @@ rm test-socket/mysql.sock
 rmdir test-socket
 ```
 
-Use only with trusted local tests. The Unix directory permissions control access. The server accepts passwordless connections and does not verify usernames. There is no TCP listener, TLS or grant management. Keep the socket private. Each connection has its own prepared statements and transaction. The server handles individual requests up to 8 MiB. Multi-packet messages, streaming parameters, complete type metadata, multiple result sets and general ORM compatibility are unverified or unsupported.
+Use only with trusted local tests. The Unix directory permissions control access. The server accepts passwordless connections and does not verify usernames. TCP uses the separate authenticated mode below. Neither transport provides TLS. Keep the socket private. Each connection has its own prepared statements and transaction. The server handles individual requests up to 8 MiB. Multi-packet messages, streaming parameters, complete type metadata, multiple result sets and general ORM compatibility are unverified or unsupported.
+
+## TCP test servers
+
+Run `npm install -D mylitedb@0.1.0-rc.8 mysql2` for this release. Use `mylitedb@latest` or `mylitedb@next` to follow an npm channel. These entry points run in Node. Native builds are included for Linux and macOS on x64 and arm64, plus Windows x64. The integration suite ran on Linux x64, native Windows x64, and Linux ARM64 under QEMU. Both macOS binaries were cross-compiled and still need a macOS runtime check. To build locally, run `cargo build --release --locked --manifest-path wire/Cargo.toml` and pass the output path as `executable`.
+
+```js
+import { MyLiteDBServer } from "mylitedb/server";
+
+let server;
+beforeAll(async () => {
+  server = await MyLiteDBServer.start({ version: "8.4", port: 0, database: "app" });
+  await server.query("CREATE TABLE t(id INT PRIMARY KEY)");
+});
+afterAll(async () => { await server?.stop(); });
+```
+
+- Pass `server.connectionOptions` to the application under test. The default administrative user is `root`. Override `user` and `password` at startup if needed. Keep options out of logs. The child reads configuration on standard input.
+- `server.query(sql, params)` reuses one connection and returns rows or a result header. Use `await server.connect(options)` to open an independent mysql2 connection and call `end()` when finished.
+- `MyLiteDBCluster.start({ replicas: 2 })` from `mylitedb/cluster` starts one primary and two replicas. Pass `coPrimary: true` for a writable first replica. The maximum replica count is 32. Stopping any node ends the shared process.
+- `cluster.waitForReplication({ timeout: 5000 })` waits for every replica. `cluster.promote(i)` selects the current zero-based replica index, rejects stale histories and switches the old primary to read-only. Read `cluster.primary` again after promotion.
+- For a single Jest or Vitest test, return the promise from `withServer` or `withCluster` in `mylitedb/testing`. See the [examples](README.md#tcp-and-replication).
+
+### Fixtures and connections
+
+Supply either `initFile` (a path or file URL) or `initSql` (SQL text) to the server or cluster. The script runs once in the selected database before the listener is ready. An SQL error or an open transaction rejects startup. Cluster nodes begin with independent copies of the same initialized state. Use SQL statements supported by the engine and omit mysql client commands such as SOURCE.
+
+The [fixture example](README.md#load-a-fixture-and-connect-an-application) uses `MyLiteDBContainer`. Its builder also accepts `withUsername`, `withPassword` and `withInitSql`. The configured startup account is an administrator. Create additional SQL users for permission tests. `await server.createPool(options)` returns a mysql2 promise pool. Check out a single connection for an entire transaction and release it in a finally block. A node crash closes its managed pools. Create a fresh pool after restart.
+
+### Replication and recovery
+
+| Operation | Behavior |
+| --- | --- |
+| `await replica.setReplicationLag(500)` | Delay application until each commit is at least 500 ms old. Pass zero to remove the delay. |
+| `await node.partition()` and `await node.heal()` | Interrupt and restore replication links in both directions. Client SQL is still available. |
+| `await node.crash()` | Close client connections and stop accepting work on this node. The other nodes continue. |
+| `await node.restart()` | Drop any remaining sessions and resume on the original port using the last committed data. Reconnect external clients. |
+| `await cluster.reseed(i)` | **Replace** an offline replica's data and accounts from the current primary. This discards divergent local changes. Restart it afterwards. |
+
+Replica indices refer to the current `cluster.replicas` array. Use a saved node reference across promotions. A disconnected, stale or divergent target cannot be promoted. After a divergence, inspect each branch before choosing which data to retain. Reseeding is explicit and requires calling `crash()` on the target first.
+
+`STOP REPLICA SQL_THREAD` pauses application while the receiver continues receiving transactions. `STOP REPLICA IO_THREAD` pauses reception. Use the matching START commands to resume. Inspect `@@global.gtid_executed`, `@@server_uuid`, `SHOW REPLICA STATUS` and `SHOW BINARY LOG STATUS`. Scalar `GTID_SUBSET` and `GTID_SUBTRACT` accept UUID interval sets with optional tags. On a native replica, use a scalar `SELECT WAIT_FOR_EXECUTED_GTID_SET(?, 5) AS result` with the primary's executed set. A result of 0 means the set was applied. A result of 1 means the timeout expired. The receiver can be ahead of the applier, so compare Retrieved_Gtid_Set with Executed_Gtid_Set. Each cluster uses its own local transaction identifiers. Delay and failover are test controls inside one Rust process.
+
+### SQL administration
+
+The engine supports individual CREATE, ALTER and DROP USER statements, account locking, GRANT, REVOKE, SHOW GRANTS and FLUSH PRIVILEGES. Use quoted accounts such as `'reader'@'%'`. TCP verifies the caching_sha2_password fast authentication response and checks supported privileges during execution. Embedded sessions are trusted administrators. User and grant changes apply immediately. Use CREATE ROLE, GRANT, SET DEFAULT ROLE and SET ROLE to assign and activate nested roles. The session keeps inherited database grants until it refreshes active roles or reconnects. Inspect CURRENT_ROLE(), information_schema.enabled_roles, mysql.role_edges and mysql.default_roles. A scoped WITH GRANT OPTION can delegate privileges the grantor holds in that scope. REPLICATION CLIENT allows status inspection.
+
+`SET GLOBAL` accepts read_only, super_read_only, sync_binlog, innodb_flush_log_at_trx_commit, max_connections and innodb_lock_wait_timeout. The two durability settings are configuration values only. No data is flushed to disk. Read selected counters and active sessions with SHOW GLOBAL STATUS, mysql.user, information_schema.PROCESSLIST, information_schema.INNODB_TRX and performance_schema.threads. Compare SHOW SESSION STATUS with SHOW GLOBAL STATUS for per-connection and aggregate command counts. Selected variables and status rows are available through performance_schema.session_variables, session_status, global_variables and global_status.
+
+Inspect schema and table grants through information_schema.SCHEMA_PRIVILEGES and TABLE_PRIVILEGES. performance_schema.data_lock_waits reports waiting and blocking thread IDs.
+
+Use STOP REPLICA before CHANGE REPLICATION SOURCE TO. Supply SOURCE_HOST as localhost or 127.0.0.1 and SOURCE_PORT as another node in this cluster. SOURCE_AUTO_POSITION=1 and paired SOURCE_USER and SOURCE_PASSWORD are accepted. Supplied credentials are checked at configuration time. START REPLICA resumes application. Inspect SHOW REPLICAS, SHOW REPLICA STATUS, SHOW BINARY LOG STATUS or performance_schema.replication_connection_status.
 
 ## Compatibility profiles
 
-Use `new MyLiteDB({ version: '9.7' })`, `new MyLiteDB({ version: '26.7' })` or `new MyLiteDB({ version: '26.10' })`. The default is 26.10. Forks retain this selection. The profile controls version reporting and the availability of VERSION_WITH_UPDATE(). The supported DDL subset is shared.
+Select `8.4`, `9.7`, `26.7` or `26.10`. MySQL 8.0 is unsupported. Embedded databases default to 26.10 and retain their selection across forks. TCP helpers default to 8.4. The 8.4 profile ignores inline column REFERENCES. Use a table-level FOREIGN KEY for enforcement across all four profiles. VERSION_WITH_UPDATE() is unavailable on 8.4 and 26.7.
 
 See [the compatibility report](COMPATIBILITY.md) for measurements, commands and gaps.
 
@@ -233,7 +284,7 @@ try {
 }
 ```
 
-The Rust API uses `Database::session()`. Open shared sessions outside transactions without temporary tables. Use SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED or REPEATABLE READ before BEGIN. Repeatable reads take a snapshot at BEGIN. Disjoint updates can merge on commit. Single-table locking reads support FOR UPDATE, NOWAIT and SKIP LOCKED. Embedded conflicting writes return 1205 immediately. NOWAIT returns 3572. The socket server retries blocked writes for up to five seconds and can detect cycles and abort a victim with 1213. Roll back failed transactions before retrying. Commit, full rollback, reset and close release locks. A new BEGIN and ordinary non-temporary table DDL commit pending shared writes. Locking reads support LIMIT with simple column ordering. Shared handles do not support temporary tables.
+The Rust API uses `Database::session()`. Open shared sessions outside transactions without temporary tables. Use SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED or REPEATABLE READ before BEGIN. A shared REPEATABLE READ transaction establishes its snapshot on its first consistent read. Locking reads and writes use current committed rows. Disjoint updates can merge on commit. Single-table locking reads support FOR UPDATE, NOWAIT and SKIP LOCKED. Embedded conflicting writes return 1205 immediately. NOWAIT returns 3572. The server uses the session innodb_lock_wait_timeout value for blocked writes, defaulting to 50 seconds. It can detect cycles and abort a victim with 1213. Roll back failed transactions before retrying. Commit, full rollback, reset and close release locks. A new BEGIN and ordinary non-temporary table DDL commit pending shared writes. Locking reads support LIMIT with simple column ordering. Shared handles do not support temporary tables.
 
 ### Calling an integer procedure
 
@@ -302,7 +353,7 @@ The server adapter uses asynchronous queries, a dedicated session and disposable
 
 ## Verification and builds
 
-Run the [standalone three-version comparisons](COMPATIBILITY.md#reproduce-without-docker) to test the Rust engine against real MySQL. See [phases 37–42](COMPATIBILITY.md#phases-3742) for tested behavior and remaining differences. Use strings for unsigned BIGINT parameters outside the JavaScript safe range and for JSON document input. JSON values are decoded on output. Temporal values use strings. The default clock uses UTC. SET time_zone supports fixed offsets.
+Run the [standalone four-version comparisons](COMPATIBILITY.md#reproduce-without-docker) to test the Rust engine against real MySQL. See [phases 37–42](COMPATIBILITY.md#phases-3742) for tested behavior and remaining differences. Use strings for unsigned BIGINT parameters outside the JavaScript safe range and for JSON document input. JSON values are decoded on output. Temporal values use strings. The default clock uses UTC. SET time_zone supports fixed offsets.
 
 For an optional differential test against MySQL 9.7 via mysql-wasm, use Node 24+ in this directory.
 

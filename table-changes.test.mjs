@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { MyLiteDB } from "./index.mjs";
-for (const version of ["9.7", "26.7", "26.10"]) {
+for (const version of ["8.4", "9.7", "26.7", "26.10"]) {
   const db = new MyLiteDB({ version });
   const sql = (s) => db.query(s);
   const scalar = (s) => db.query(s, [], { rowMode: "array" }).rows[0][0];

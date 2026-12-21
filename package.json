@@ -1,6 +1,6 @@
 {
   "name": "mylitedb",
-  "version": "0.1.0-rc.6",
+  "version": "0.1.0-rc.8",
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",
   "exports": {
@@ -11,10 +11,25 @@
     "./browser": {
       "types": "./browser.d.mts",
       "default": "./browser.mjs"
+    },
+    "./server": {
+      "types": "./server.d.mts",
+      "default": "./tcp.mjs"
+    },
+    "./cluster": {
+      "types": "./cluster.d.mts",
+      "default": "./cluster.mjs"
+    },
+    "./testing": {
+      "types": "./testing.d.mts",
+      "default": "./testing.mjs"
     }
   },
   "scripts": {
     "test": "node verify.mjs",
+    "test:replication": "node cluster-live.mjs",
+    "bench:server": "node server-bench.mjs",
+    "test:server": "node --test server-integration.test.mjs",
     "bench": "node bench.mjs"
   },
   "files": [
@@ -36,7 +51,14 @@
     "GUIDE.md",
     "docs",
     "live-results.txt",
-    "bench.mjs"
+    "bench.mjs",
+    "tcp.mjs",
+    "server.d.mts",
+    "cluster.mjs",
+    "cluster.d.mts",
+    "testing.mjs",
+    "testing.d.mts",
+    "bin"
   ],
   "repository": {
     "type": "git",
@@ -56,5 +78,13 @@
     "tag": "next",
     "registry": "https://registry.npmjs.org/"
   },
-  "types": "./index.d.mts"
+  "types": "./index.d.mts",
+  "peerDependencies": {
+    "mysql2": "^3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "mysql2": {
+      "optional": true
+    }
+  }
 }

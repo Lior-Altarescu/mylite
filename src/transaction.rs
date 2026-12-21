@@ -6,6 +6,7 @@ type Snapshot = Tree<String, Table>;
 #[derive(Clone)]
 pub(super) struct Transaction {
     start: Snapshot,
+    pub(super) view: Option<Snapshot>,
     points: Rc<Vec<(String, Snapshot)>>,
 }
 
@@ -27,6 +28,7 @@ impl Database {
         // A second BEGIN commits the previous transaction.
         self.transaction = Some(Transaction {
             start: self.tables.clone(),
+            view: None,
             points: Default::default(),
         });
     }
@@ -120,6 +122,22 @@ impl Database {
 }
 
 impl Transaction {
+    pub(super) fn consistent(&mut self, local: &Snapshot, dirty: bool) -> Result<Snapshot> {
+        let Some(view) = &self.view else {
+            self.view = Some(self.start.clone());
+            return Ok(local.clone());
+        };
+        if !dirty {
+            return Ok(view.clone());
+        }
+        let mut result = view.clone();
+        for (name, base) in self.start.iter() {
+            if let (Some(current), Some(old)) = (local.get(name), view.get(name)) {
+                result.insert_mut(name.clone(), current.overlay_rows(base, old, false)?);
+            }
+        }
+        Ok(result)
+    }
     pub(super) fn rebase(&mut self, tables: &mut Snapshot, latest: &Snapshot) -> Result<()> {
         let merge = |local: &Snapshot| -> Result<Snapshot> {
             let mut result = latest.clone();

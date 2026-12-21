@@ -5,6 +5,7 @@ use syntax::{ident, word};
 
 #[derive(Clone)]
 pub(crate) enum Command {
+    Admin(Vec<Token>),
     Warnings(diagnostics::Report),
     Control(prepared::Control),
     Sql(Statement, syntax::Options),

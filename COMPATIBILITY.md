@@ -1,6 +1,49 @@
 # mylitedb compatibility report
 
-The target is the three newest MySQL release lines in [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). mylitedb runs the same embedded Rust engine for all three profiles. Full MySQL compatibility remains open.
+The supported profiles are MySQL 8.4, 9.7, 26.7 and 26.10. Full MySQL compatibility remains open. Earlier release reports below retain their original scope.
+
+## Server and cluster comparisons
+
+The [local results](live-results.txt) cover 8.4.10, 9.7.4, 26.7.0 and 26.10.0. The SQL fixtures use [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). Each version passed 79 [server comparisons](server-live.mjs), 952 [prepared GTID and application comparisons](workload-live.mjs), seven [concurrency comparisons](concurrency-live.mjs) and a [two-server replication scenario](cluster-live.mjs). The server checks use a reconstruction of the reported SQL categories. The original 33 statements were unavailable. These are independent checks. No downstream private application test suite was available here.
+
+Run [the standalone suite](#reproduce-without-docker) and, with mysql2 installed, run these additional checks on a non-root Linux test host.
+
+```sh
+npm run test:server
+node cluster-live.mjs /path/to/mysql-installations
+```
+
+The replication comparison starts fresh MySQL pairs on loopback. It checks visible rows, the connected replica count and replica thread status across a pause, rollback, savepoint and restart. The separate [native tests](server-integration.test.mjs) cover account rotation, prepared access after revocation, promotion, divergence and cleanup.
+
+The Rust cluster serializes writes in one process and applies committed snapshots in order. Positions and transaction identifiers describe this local log. Once all nodes share a committed prefix, the server frees its snapshot history and retains transaction counters. Stopped, delayed and divergent nodes can still accumulate history until they catch up or are reseeded. A divergent prefix stops replication to protect local writes. The cluster has no MySQL binlog codec, disk recovery, automatic election, remote channels or cross-process replication. Performance and information schema views expose selected columns. Use this for trusted local tests with synthetic data.
+
+## Phases 73–78
+
+| Phase | Implementation and checks |
+| --- | --- |
+| 73 | Added fixture initialization from a file or SQL text, connection getters, and tests for invalid startup and cluster state. |
+| 74 | Added role creation, nested grants, admin option, default and active roles, cycle checks and role metadata. |
+| 75 | Compared global and session variables, per-connection counters and privilege views. |
+| 76 | Compared tagged GTID arithmetic, separate received and applied positions, and GTID waits during pause and catch-up. |
+| 77 | Buffered native packet reads, reused a reply channel per connection and exercised managed mysql2 pools across rollback, shutdown and restart. |
+| 78 | Replayed a deterministic workload on all four profiles and checked packaged builds. |
+
+The 952 comparisons per profile include 512 prepared GTID operations, five malformed sets and 435 application checks. A restricted user runs 64 transactions with savepoints and prepared reads. Checks include setup, role activation, permission failures and reads before and after refreshing revoked permissions. The counts describe a fixed corpus. They do not measure the percentage of MySQL features supported.
+
+Role support covers selected account statements and database and table grants. Mandatory roles, complete system catalogs, arbitrary authentication plugins and full privilege equivalence remain outside this coverage. The native GTID wait tests cover scalar queries. Tagged set arithmetic does not implement a MySQL replication transport. The Node helper exposes a small subset of the MySQL container lifecycle and cannot supply Docker networks or unrelated services.
+
+## Phases 67–72
+
+| Phase | Validation and scope |
+| --- | --- |
+| 67 | Extended the live comparison to cross-schema reads, DDL, catalog inventory, user rotation, privilege metadata and variables. The comparison disables the reference event scheduler to exclude its daemon from Threads_running. |
+| 68 | Separated receiver and applier positions, added per-instance UUIDs, GTID set operations and delayed replication, and reclaimed acknowledged log images. |
+| 69 | Compared repeatable reads with current locking reads, a blocked update, statement timeout and subsequent commit on two real connections. |
+| 70 | Added scoped grant delegation, replication monitoring, privilege views, lock wait metadata and session lock timeouts. |
+| 71 | Tested client disconnects, rollback of open transactions, replication partitions, promotion, restart and explicit recovery of a divergent branch. |
+| 72 | Tested packaged Linux x64 and Windows x64 builds and the Linux ARM64 binary under QEMU. The macOS x64 and arm64 builds are unverified at runtime. Added a server benchmark and checked large result packets, including TINYTEXT, MEDIUMTEXT and LONGTEXT. |
+
+The cluster tests use the same Rust implementation across profiles. Real MySQL pairs validate common SQL outcomes. The failure controls, time delays, reseeding and promotion policy are local testing features. Full GTID protocol support, general privilege parity, multi-source channels and durable recovery remain open.
 
 ## Phases 49–54
 
@@ -227,7 +270,7 @@ The Rust integration suite passed all six tests. Node regression tests, Chromium
 
 ### Reproduce without Docker
 
-Use Linux as a non-root user with Rust, Node, GNU timeout and mysql2 installed. The script builds the wire binary with Cargo. Extract the standalone MySQL distributions into three directories named 9.7.4, 26.7.0 and 26.10.0 under one root. Each directory must contain bin/mysql and bin/mysqld. Supply the sql-ddl-kit revision above and mysql2/promise.js. The third argument defaults to the kit checkout's node_modules/mysql2/promise.js. Keep TMPDIR short enough for Unix socket paths.
+Use Linux as a non-root user with Rust, Node, GNU timeout and mysql2 installed. The script builds the wire binary with Cargo. Extract the standalone MySQL distributions into four directories named 8.4.10, 9.7.4, 26.7.0 and 26.10.0 under one root. Each directory must contain bin/mysql and bin/mysqld. Supply the sql-ddl-kit revision above and mysql2/promise.js. The third argument defaults to the kit checkout's node_modules/mysql2/promise.js. Keep TMPDIR short enough for Unix socket paths.
 
 ```sh
 cargo test --release --locked

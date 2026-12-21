@@ -298,6 +298,15 @@ fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
 pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
     let upper = sql.to_ascii_uppercase();
     if ![
+        "USER",
+        "ROLE",
+        "GRANT",
+        "REVOKE",
+        "PRIVILEGES",
+        "INNODB_LOCK_WAIT_TIMEOUT",
+        "GLOBAL",
+        "STATUS",
+        "PROCESSLIST",
         "SERIAL",
         "WARNINGS",
         "ERRORS",
@@ -320,6 +329,13 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
                 .collect());
         }
     }
+    let spaced;
+    let sql = if sql.contains('@') {
+        spaced = admin::separate_host(sql);
+        &spaced
+    } else {
+        sql
+    };
     let mut tokens = Tokenizer::new(&MySqlDialect {}, sql)
         .tokenize()
         .map_err(|e| e.to_string())?;
@@ -361,6 +377,9 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
         .into_iter()
         .filter(|part| !part.is_empty())
         .map(|t| {
+            if admin::handles(t) {
+                return Ok(program::Command::Admin(t.to_vec()));
+            }
             if word(&t[0]) == "SHOW" {
                 let (count, tail) = match &t[1..] {
                     [c, Token::LParen, Token::Mul, Token::RParen, rest @ ..]

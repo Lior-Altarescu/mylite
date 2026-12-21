@@ -66,9 +66,9 @@ for (const [version, server] of Object.entries(reference.servers)) {
   child.exec(
     "CREATE TABLE p(id INT PRIMARY KEY); CREATE TABLE c(n INT REFERENCES p(id) ON UPDATE CASCADE ON DELETE SET NULL); INSERT INTO p VALUES(1); INSERT INTO c VALUES(1); UPDATE p SET id=2",
   );
-  assert.deepEqual(q("SELECT n FROM c").rows, [{ n: 2 }]);
+  assert.deepEqual(q("SELECT n FROM c").rows, [{ n: version === "8.4" ? 1 : 2 }]);
   q("DELETE FROM p");
-  assert.deepEqual(q("SELECT n FROM c").rows, [{ n: null }]);
+  assert.deepEqual(q("SELECT n FROM c").rows, [{ n: version === "8.4" ? 1 : null }]);
   child.exec(
     "CREATE TABLE strings(v VARCHAR(40), UNIQUE INDEX uk(v(3))); INSERT INTO strings VALUES ('abcdef')",
   );

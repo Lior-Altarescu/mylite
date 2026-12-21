@@ -1,4 +1,96 @@
 {
+  "8.4": {
+    "version": "8.4.10",
+    "catalog": "account\tp0\tNULL\tLINEAR KEY\tNULL\tNULL\naccount\tp1\tNULL\tLINEAR KEY\tNULL\tNULL\naudit_test\tp0\tNULL\tRANGE\tNULL\t2026\naudit_test\tp1\tNULL\tRANGE\tNULL\tMAXVALUE\nlabels\tp1\tNULL\tLIST COLUMNS\tNULL\t('a',1),('b',2)\nlabels\tp2\tNULL\tLIST COLUMNS\tNULL\t('c',3)\nproduct\tp0\tNULL\tLINEAR HASH\tNULL\tNULL\nproduct\tp1\tNULL\tLINEAR HASH\tNULL\tNULL\nproduct\tp2\tNULL\tLINEAR HASH\tNULL\tNULL\nproduct\tp3\tNULL\tLINEAR HASH\tNULL\tNULL\nrates\tp0\tNULL\tLIST\tNULL\t1,2\nrates\tp1\tNULL\tLIST\tNULL\tNULL,3\nsales\tlow\tlow0\tRANGE\tHASH\t100\nsales\tlow\tlow1\tRANGE\tHASH\t100\nsales\thigh\thigh0\tRANGE\tHASH\tMAXVALUE\nsales\thigh\thigh1\tRANGE\tHASH\tMAXVALUE\nwindows_test\tp0\tNULL\tRANGE COLUMNS\tNULL\t'2026-01-01'\nwindows_test\tp1\tNULL\tRANGE COLUMNS\tNULL\tMAXVALUE",
+    "errors": [
+      {
+        "sql": "CREATE TABLE bad(a VARCHAR(12)) PARTITION BY HASH(a)",
+        "errno": 1659,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY HASH(1)",
+        "errno": 1486,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int UNIQUE) PARTITION BY KEY()",
+        "errno": 1488,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY HASH(a)(PARTITION p0 ENGINE=InnoDB,PARTITION p1)",
+        "errno": 1497,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY HASH(a) PARTITIONS 0",
+        "errno": 1504,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY RANGE(a) (PARTITION lo VALUES LESS THAN(3),PARTITION hi VALUES LESS THAN(2))",
+        "errno": 1493,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY KEY()",
+        "errno": 1488,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY LIST(a)(PARTITION lo VALUES IN (1),PARTITION hi VALUES IN (1,2))",
+        "errno": 1495,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY HASH(b) PARTITIONS 4",
+        "errno": 1054,
+        "state": "42S22"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int PRIMARY KEY,b int) PARTITION BY HASH(b)",
+        "errno": 1503,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY RANGE(a) PARTITIONS 2 (PARTITION lo VALUES LESS THAN(3))",
+        "errno": 1064,
+        "state": "42000"
+      },
+      {
+        "sql": "CREATE TABLE bad(a int) PARTITION BY RANGE(a) (PARTITION lo VALUES LESS THAN(3), PARTITION lo VALUES LESS THAN(MAXVALUE))",
+        "errno": 1517,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TEMPORARY TABLE bad(a int) PARTITION BY HASH(a)",
+        "errno": 1562,
+        "state": "HY000"
+      },
+      {
+        "sql": "CREATE TABLE spatial_0(v POINT); CREATE SPATIAL INDEX g ON spatial_0(v)",
+        "errno": 1252,
+        "state": "42000"
+      },
+      {
+        "sql": "CREATE TABLE spatial_1(v INT NOT NULL); CREATE SPATIAL INDEX g ON spatial_1(v)",
+        "errno": 1687,
+        "state": "42000"
+      },
+      {
+        "sql": "CREATE TABLE spatial_2(v POINT NOT NULL,w POINT NOT NULL); CREATE SPATIAL INDEX g ON spatial_2(v,w)",
+        "errno": 1070,
+        "state": "42000"
+      },
+      {
+        "sql": "CREATE TABLE spatial_3(v POINT NOT NULL); CREATE SPATIAL INDEX g ON spatial_3(v(4))",
+        "errno": 1089,
+        "state": "HY000"
+      }
+    ],
+    "generated": "CREATE TABLE `sales` (`id` INT NOT NULL, `region` INT NOT NULL, PRIMARY KEY (`id`, `region`)) ENGINE=InnoDB PARTITION BY RANGE (`id`) SUBPARTITION BY HASH (`region`) SUBPARTITIONS 2 (PARTITION `low` VALUES LESS THAN (100) (SUBPARTITION `low0`, SUBPARTITION `low1`), PARTITION `high` VALUES LESS THAN (MAXVALUE) (SUBPARTITION `high0`, SUBPARTITION `high1`));\nCREATE TABLE `product` (`id` INT PRIMARY KEY) PARTITION BY LINEAR HASH (`id`) PARTITIONS 4;\nCREATE TABLE `account` (`id` INT PRIMARY KEY) PARTITION BY LINEAR KEY ALGORITHM=2 () PARTITIONS 2;\nCREATE TABLE `labels` (`zone` CHAR(1), `tenant` INT) PARTITION BY LIST COLUMNS (`zone`, `tenant`) (PARTITION `p1` VALUES IN (('a', 1), ('b', 2)) COMMENT='first', PARTITION `p2` VALUES IN (('c', 3)));\nCREATE TABLE `rates` (`id` INT) PARTITION BY LIST (`id`) (PARTITION `p0` VALUES IN (1, 2) ENGINE=InnoDB, PARTITION `p1` VALUES IN (3, NULL) ENGINE=InnoDB);\nCREATE TABLE `windows_test` (`created` DATE) PARTITION BY RANGE COLUMNS (`created`) (PARTITION `p0` VALUES LESS THAN ('2026-01-01'), PARTITION `p1` VALUES LESS THAN (MAXVALUE));\nCREATE TABLE `audit_test` (`created` DATE) PARTITION BY RANGE (YEAR(`created`)) (PARTITION `p0` VALUES LESS THAN (2026), PARTITION `p1` VALUES LESS THAN (MAXVALUE));"
+  },
   "9.7": {
     "version": "9.7.4",
     "catalog": "account\tp0\tNULL\tLINEAR KEY\tNULL\tNULL\naccount\tp1\tNULL\tLINEAR KEY\tNULL\tNULL\naudit_test\tp0\tNULL\tRANGE\tNULL\t2026\naudit_test\tp1\tNULL\tRANGE\tNULL\tMAXVALUE\nlabels\tp1\tNULL\tLIST COLUMNS\tNULL\t('a',1),('b',2)\nlabels\tp2\tNULL\tLIST COLUMNS\tNULL\t('c',3)\nproduct\tp0\tNULL\tLINEAR HASH\tNULL\tNULL\nproduct\tp1\tNULL\tLINEAR HASH\tNULL\tNULL\nproduct\tp2\tNULL\tLINEAR HASH\tNULL\tNULL\nproduct\tp3\tNULL\tLINEAR HASH\tNULL\tNULL\nrates\tp0\tNULL\tLIST\tNULL\t1,2\nrates\tp1\tNULL\tLIST\tNULL\tNULL,3\nsales\tlow\tlow0\tRANGE\tHASH\t100\nsales\tlow\tlow1\tRANGE\tHASH\t100\nsales\thigh\thigh0\tRANGE\tHASH\tMAXVALUE\nsales\thigh\thigh1\tRANGE\tHASH\tMAXVALUE\nwindows_test\tp0\tNULL\tRANGE COLUMNS\tNULL\t'2026-01-01'\nwindows_test\tp1\tNULL\tRANGE COLUMNS\tNULL\tMAXVALUE",

@@ -1,4 +1,136 @@
 {
+  "8.4": {
+    "catalog": [
+      [
+        {
+          "TABLE_NAME": "child",
+          "COLUMN_NAME": "id",
+          "ORDINAL_POSITION": 1
+        },
+        {
+          "TABLE_NAME": "child",
+          "COLUMN_NAME": "ref_id",
+          "ORDINAL_POSITION": 2
+        },
+        {
+          "TABLE_NAME": "ledger",
+          "COLUMN_NAME": "cents",
+          "ORDINAL_POSITION": 1
+        },
+        {
+          "TABLE_NAME": "ledger",
+          "COLUMN_NAME": "iso",
+          "ORDINAL_POSITION": 2
+        },
+        {
+          "TABLE_NAME": "ledger",
+          "COLUMN_NAME": "id",
+          "ORDINAL_POSITION": 3
+        }
+      ],
+      [
+        {
+          "INDEX_NAME": "by_code",
+          "COLUMN_NAME": "iso",
+          "SEQ_IN_INDEX": 1
+        },
+        {
+          "INDEX_NAME": "ledger_amount",
+          "COLUMN_NAME": "cents",
+          "SEQ_IN_INDEX": 1
+        },
+        {
+          "INDEX_NAME": "PRIMARY",
+          "COLUMN_NAME": "id",
+          "SEQ_IN_INDEX": 1
+        }
+      ],
+      []
+    ],
+    "inventory": [
+      "SELECT TABLE_NAME,COLUMN_NAME,ORDINAL_POSITION FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY TABLE_NAME,ORDINAL_POSITION",
+      "SELECT INDEX_NAME,COLUMN_NAME,SEQ_IN_INDEX FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='ledger' ORDER BY INDEX_NAME,SEQ_IN_INDEX",
+      "SELECT CONSTRAINT_NAME FROM information_schema.table_constraints WHERE table_schema=DATABASE() AND constraint_type IN ('CHECK','FOREIGN KEY')"
+    ],
+    "generated": "CREATE TABLE `ledger` (`id` INT PRIMARY KEY, `amount` INT NOT NULL, `extra` INT, INDEX `by_amount` (`amount`, `extra`), INDEX `unused` (`extra`));\nCREATE TABLE `child` (`id` INT PRIMARY KEY, `ref_id` INT, CONSTRAINT `ledger_fk` FOREIGN KEY (`ref_id`) REFERENCES `ledger`(`id`));\nALTER TABLE `ledger` CHANGE COLUMN `amount` `cents` BIGINT NOT NULL FIRST;\nALTER TABLE `ledger` ADD COLUMN `iso` CHAR(3) NOT NULL AFTER `cents`;\nALTER TABLE `ledger` MODIFY COLUMN `extra` BIGINT AFTER `iso`;\nALTER TABLE `ledger` DROP INDEX `unused`;\nALTER TABLE `ledger` RENAME INDEX `by_amount` TO `ledger_amount`;\nALTER TABLE `ledger` DROP COLUMN `extra`;\nCREATE INDEX `idx_code` ON `ledger` (`iso`);\nALTER TABLE `ledger` RENAME INDEX `idx_code` TO `by_code`;\nALTER TABLE `ledger` ADD CONSTRAINT `positive` CHECK (`cents` > 0);\nALTER TABLE `ledger` DROP CHECK `positive`;\nALTER TABLE `child` DROP FOREIGN KEY `ledger_fk`;\nALTER TABLE `child` DROP PRIMARY KEY;",
+    "original": "\nCREATE TABLE ledger(id INT PRIMARY KEY,amount INT NOT NULL,extra INT,KEY by_amount(amount,extra), KEY unused(extra));\nCREATE TABLE child(id INT PRIMARY KEY,ref_id INT,CONSTRAINT ledger_fk FOREIGN KEY(ref_id) REFERENCES ledger(id));\nALTER TABLE ledger CHANGE COLUMN amount cents BIGINT NOT NULL FIRST;\nALTER TABLE ledger ADD COLUMN iso CHAR(3) NOT NULL AFTER cents;\nALTER TABLE ledger MODIFY COLUMN extra BIGINT AFTER iso;\nALTER TABLE ledger DROP INDEX unused;\nALTER TABLE ledger RENAME KEY by_amount TO ledger_amount;\nALTER TABLE ledger DROP COLUMN extra;\nCREATE INDEX idx_code ON ledger(iso);\nALTER TABLE ledger RENAME INDEX idx_code TO by_code;\nALTER TABLE ledger ADD CONSTRAINT positive CHECK(cents>0);\nALTER TABLE ledger DROP CHECK positive;\nALTER TABLE child DROP FOREIGN KEY ledger_fk;\nALTER TABLE child DROP PRIMARY KEY;\n",
+    "keyRows": [
+      [
+        [
+          1,
+          3,
+          5,
+          25,
+          1000000
+        ],
+        [
+          -100,
+          -1,
+          0,
+          2,
+          4,
+          10,
+          257,
+          65535
+        ]
+      ],
+      [
+        [
+          5
+        ],
+        [
+          0,
+          4,
+          65535
+        ],
+        [
+          3
+        ],
+        [
+          -100,
+          -1,
+          2,
+          10,
+          257
+        ],
+        [
+          1,
+          25,
+          1000000
+        ]
+      ],
+      [
+        [
+          5
+        ],
+        [
+          0
+        ],
+        [],
+        [
+          -100,
+          -1,
+          2,
+          10
+        ],
+        [
+          1,
+          25,
+          1000000
+        ],
+        [
+          4,
+          65535
+        ],
+        [
+          3
+        ],
+        [
+          257
+        ]
+      ]
+    ]
+  },
   "9.7": {
     "catalog": [
       [

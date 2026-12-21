@@ -4,7 +4,7 @@ I tested the public [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altar
 
 ## Current native comparison
 
-Use [the standalone test instructions](COMPATIBILITY.md#reproduce-without-docker) to replay the kit constraint generator, strict expressions, commerce batches, partition errors and table changes against three local reference installations. The embedded Rust engine handles the stock view, audit trigger, replenishment procedure and two-session NOWAIT scenario directly. The mysql-wasm notes below describe the earlier integration investigation.
+Use [the standalone test instructions](COMPATIBILITY.md#reproduce-without-docker) to replay the kit constraint generator, strict expressions, commerce batches, partition errors and table changes against four local reference installations. The embedded Rust engine handles the stock view, audit trigger, replenishment procedure and two-session NOWAIT scenario directly. The mysql-wasm notes below describe the earlier integration investigation.
 
 ## What failed
 

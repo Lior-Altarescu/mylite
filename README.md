@@ -2,18 +2,18 @@
 
 [![npm](https://img.shields.io/npm/v/mylitedb/next?label=npm%20next)](https://www.npmjs.com/package/mylitedb)
 [![Rust](https://img.shields.io/badge/engine-Rust-b45309)](Cargo.toml)
-[![MySQL comparisons](https://img.shields.io/badge/MySQL-9.7%20%7C%2026.7%20%7C%2026.10-087e77)](COMPATIBILITY.md#phases-4954)
+[![MySQL comparisons](https://img.shields.io/badge/MySQL-8.4%20%7C%209.7%20%7C%2026.7%20%7C%2026.10-087e77)](COMPATIBILITY.md#server-and-cluster-comparisons)
 [![License](https://img.shields.io/badge/license-MIT-854dcb)](LICENSE)
 
 # mylitedb
 
 Load a MySQL test fixture once. Give every test an independent copy with `fork()`, or open two sessions against the same data to test transaction visibility and row locks.
 
-mylitedb is a Rust database for automated tests. The same engine runs inside Node.js and browsers through WebAssembly, or behind a private Unix socket for MySQL clients. No Docker, MySQL installation or runtime npm dependencies are required for the embedded API.
+mylitedb is a Rust database for automated tests. The same engine runs inside Node.js and browsers through WebAssembly, or as a local server for MySQL clients. No Docker, MySQL installation or runtime npm dependencies are required for the embedded API.
 
-[Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylitedb/releases)
+[Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [TCP and replication](#tcp-and-replication) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylitedb/releases)
 
-> **Release candidate.** mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
+> **Release candidate 0.1.0-rc.8.** mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
 
 **Breaking change in rc.6** · Update Node.js imports and constructor calls to `MyLiteDB`. In browsers, use `initMyLiteDB`. The previous export names have been removed.
 
@@ -25,10 +25,10 @@ Install [`mylitedb` from npm](https://www.npmjs.com/package/mylitedb) in your No
 npm install -D mylitedb
 ```
 
-These examples require rc.6. To pin this version, run the following command.
+The default install follows `latest`. Use `mylitedb@next` for the preview channel. To keep test runs on rc.8 as the tags move, pin the exact version.
 
 ```sh
-npm install --save-dev --save-exact mylitedb@0.1.0-rc.6
+npm install --save-dev --save-exact mylitedb@0.1.0-rc.8
 ```
 
 The package name is `mylitedb` in both environments. Use `mylitedb/browser` for browser imports.
@@ -178,9 +178,114 @@ A procedure selected a row into a local variable, then assigned its value to an 
 | Node.js | Import `MyLiteDB` from `mylitedb`. The embedded API is synchronous. |
 | Browser | Import `initMyLiteDB` from `mylitedb/browser`, then call `const MyLiteDB = await initMyLiteDB()`. Serve the WASM file with the application/wasm MIME type. |
 | Rust | Use the [source crate](Cargo.toml) as a path dependency. Start with `Database::new()` and `execute(sql, &[])`. |
-| mysql2 or an ORM | Download the complete archive and [start the Unix socket server](GUIDE.md#connect-a-mysql-driver). The included executable targets Linux x86-64. |
+| mysql2 or an ORM | Start a loopback listener with `MyLiteDBServer.start()` or [use a private Unix socket](GUIDE.md#connect-a-mysql-driver). |
+| Replication tests | Use `MyLiteDBCluster` for independent nodes, source changes and promotion. |
 
-The default profile is `26.10`. You can also select `26.7` or `9.7`. The profiles share a SQL implementation and differ in selected version-specific behavior.
+MySQL **8.4** is the minimum. The available profiles are `8.4`, `9.7`, `26.7` and `26.10`. The embedded API defaults to 26.10. The TCP and cluster helpers default to 8.4.
+
+## TCP and replication
+
+Starting with rc.8, the npm package includes native test servers for Linux and macOS on x64 and arm64, plus Windows x64. Install `mysql2` alongside the package for the Node server helpers. The embedded and browser APIs still work without a driver.
+
+```sh
+npm install --save-dev mylitedb@0.1.0-rc.8 mysql2
+```
+
+Start a server on an available loopback port. Supply the returned connection options to the same client your application uses.
+
+```js
+import mysql from "mysql2/promise";
+import { withServer } from "mylitedb/testing";
+
+await withServer(async (server) => {
+  const client = await mysql.createConnection(server.connectionOptions);
+  try {
+    await client.query("CREATE TABLE items (id INT PRIMARY KEY)");
+    await client.execute("INSERT INTO items VALUES (?)", [7]);
+    const [rows] = await client.query("SELECT * FROM items");
+    console.log(rows); // [{ id: 7 }]
+  } finally {
+    await client.end();
+  }
+}, { version: "8.4", database: "shop" });
+```
+
+### Load a fixture and connect an application
+
+For a test suite that expects a MySQL host and port, use the Node test helper. It starts a native process on loopback. The following example loads a UTF-8 SQL file before any client can query the database.
+
+```sql
+-- fixture.sql
+CREATE TABLE items (id INT PRIMARY KEY, units INT);
+INSERT INTO items VALUES (7, 12);
+```
+
+```js
+import { MyLiteDBContainer } from "mylitedb/testing";
+
+const server = await new MyLiteDBContainer("8.4")
+  .withDatabase("shop")
+  .withInitScript(new URL("./fixture.sql", import.meta.url))
+  .start();
+try {
+  const pool = await server.createPool({ connectionLimit: 4 });
+  const [rows] = await pool.execute("SELECT units FROM items WHERE id = ?", [7]);
+  console.log(rows[0].units); // 12
+} finally {
+  await server.stop(); // closes managed pools too
+}
+```
+
+Pass `server.getConnectionUri()` to a client that accepts a MySQL URI, or use `server.getHost()` and `server.getMappedPort(3306)`. Keep the URI private because it includes the generated password. The helper implements selected MySQL container methods. Suites that create Docker networks or coordinate other services still need an adapter.
+
+### Wait for replication
+
+Pause a replica, write on the primary and verify the replica catches up before promotion.
+
+```js
+import assert from "node:assert/strict";
+import { withCluster } from "mylitedb/testing";
+
+await withCluster(async (cluster) => {
+  const { primary, replicas: [replica] } = cluster;
+  await primary.query("CREATE TABLE items (id INT PRIMARY KEY)");
+  await replica.stopReplication();
+  await primary.query("INSERT INTO items VALUES (7)");
+  assert.deepEqual(await replica.query("SELECT * FROM items"), []);
+  await replica.startReplication();
+  await cluster.waitForReplication();
+  assert.deepEqual(await replica.query("SELECT * FROM items"), [{ id: 7 }]);
+  await cluster.promote(0);
+  assert.equal(cluster.primary, replica);
+}, { version: "8.4", replicas: 2 });
+```
+
+### Test a primary failure
+
+Keep a replica behind, verify that promotion fails, then recover and switch writers. You can run this in a Jest or Vitest test with the imports from the previous example.
+
+```js
+await withCluster(async (cluster) => {
+  const oldPrimary = cluster.primary;
+  const [standby] = cluster.replicas;
+  await standby.partition();
+  await oldPrimary.query("CREATE TABLE inventory (id INT PRIMARY KEY)");
+  await assert.rejects(cluster.promote(0));
+  await standby.heal();
+  await cluster.waitForReplication();
+
+  await oldPrimary.crash();
+  await cluster.promote(0);
+  await cluster.primary.query("INSERT INTO inventory VALUES (1)");
+  await oldPrimary.restart();
+  await cluster.waitForReplication();
+  assert.deepEqual(await oldPrimary.query("SELECT * FROM inventory"), [{ id: 1 }]);
+});
+```
+
+`partition()` interrupts replication traffic while leaving SQL connections available for assertions. `crash()` closes the node's client connections and discards open transactions. Both nodes live in one process, which retains committed data for restart.
+
+The helpers stop the native process even when the callback throws. For suite hooks, use the [server and cluster API](GUIDE.md#tcp-test-servers). Replication uses an in-memory log of committed snapshots. Real MySQL remains necessary for binary log interoperability, crash recovery and network partitions.
 
 ## Performance
 
@@ -196,20 +301,37 @@ Run `node bench.mjs` from the checkout. The [benchmark](bench.mjs) measures 11 b
 
 The [raw timings](docs/benchmarks.md) include the previous release on the same host. Host load varied. These measurements describe fixture isolation and the first write only.
 
+### Local rc.8 server measurements
+
+Prepared primary-key reads per second on Linux x64 using mysql2. The pool column measures four concurrent TCP clients. The other throughput columns use one client each. Compare the Unix columns for the same transport.
+
+| Profile | Server ready | Pair ready | Server RSS | TCP | TCP pool | Unix | MySQL Unix | MySQL RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8.4 | 9.08 ms | 20.66 ms | 7.5 MiB | 2,299 | 7,764 | 5,838 | 10,352 | 491.2 MiB |
+| 9.7 | 8.86 ms | 22.72 ms | 9.4 MiB | 2,355 | 7,028 | 5,257 | 9,384 | 495.7 MiB |
+| 26.7 | 9.30 ms | 19.85 ms | 9.2 MiB | 2,300 | 8,187 | 6,314 | 12,169 | 497.6 MiB |
+| 26.10 | 8.45 ms | 21.26 ms | 9.4 MiB | 2,571 | 7,942 | 6,302 | 11,619 | 495.3 MiB |
+
+Readiness includes launch, connection and a successful query on every node. RSS covers the server process after the workload. MySQL used the standalone test configuration with a 48 MiB InnoDB buffer pool and other tests had already run on it. The sample measures test environments with different storage and durability behavior. See [method and raw results](docs/server-performance.md).
+
 ## Compatibility
 
 The [differential suite](standalone.sh) runs statements against mylitedb and fresh standalone MySQL installations over private Unix sockets. It checks rows, affected counts, selected error numbers and SQLSTATE values. The same cases run on each server.
 
-| Checks in rc.5 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
-| --- | ---: | ---: | ---: |
-| New SQL cases across phases 49–54 | 75/75 | 75/75 | 75/75 |
-| mysql2 protocol and session checks | 51/51 | 51/51 | 51/51 |
-| Generated statements across four seeds | 2,632/2,632 | 2,632/2,632 | 2,632/2,632 |
-| Scalar values | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 |
+| Local comparison | MySQL 8.4.10 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
+| --- | ---: | ---: | ---: | ---: |
+| DDL and SQL comparisons | 399/399 | 399/399 | 399/399 | 399/399 |
+| Account, global and catalog checks | 79/79 | 79/79 | 79/79 | 79/79 |
+| [Prepared GTID and application checks](workload-live.mjs) | 952/952 | 952/952 | 952/952 | 952/952 |
+| Concurrent reads, writes and lock waits | 7/7 | 7/7 | 7/7 | 7/7 |
+| mysql2 protocol and session checks | 51/51 | 51/51 | 51/51 | 51/51 |
+| Scalar values | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 |
+
+The [replication comparison](cluster-live.mjs) also ran against a source and replica on each version. It compared committed rows and server state during rollback, pause, catch-up and savepoint recovery. It also checked GTID wait timeouts and successful execution after restart.
 
 The [client suite](integration/orm.mjs) runs CRUD through four ORMs. It applies a Prisma migration twice and checks that the second pass preserves data and leaves exactly one history record. It also covers TypeORM synchronization and migration reversal, two Drizzle migrations, Sequelize associations and schema changes, and rollback through Prisma and Sequelize.
 
-The suite covers a finite set of behaviors. Multi-schema catalogs, gap locks, advanced stored programs, collations, named time zones and migration tools still have gaps. See [coverage and limitations](COMPATIBILITY.md#phases-4954), [supported SQL](GUIDE.md#supported-sql) and [live output](live-results.txt).
+The suite covers a finite set of behaviors. Multi-schema catalogs, gap locks, advanced stored programs, collations, named time zones and migration tools still have gaps. See [coverage and limitations](COMPATIBILITY.md#server-and-cluster-comparisons), [supported SQL](GUIDE.md#supported-sql) and [live output](live-results.txt).
 
 ## Development
 
@@ -218,15 +340,17 @@ The checkout includes compiled WebAssembly builds. Run these commands from the r
 ```sh
 node demo.mjs
 node verify.mjs
+npm install --no-save mysql2
+npm run test:server
 cargo test --release --locked
 node bench.mjs
 ```
 
-[Rebuild the engine](GUIDE.md#verification-and-builds) · [Run the three-server comparison](COMPATIBILITY.md#reproduce-the-release-checks) · [Test sql-ddl-kit](KIT.md)
+[Rebuild the engine](GUIDE.md#verification-and-builds) · [Run the four-server comparison](COMPATIBILITY.md#reproduce-the-release-checks) · [Test sql-ddl-kit](KIT.md)
 
 ## Security and distribution
 
-Use trusted SQL and synthetic data. The optional socket accepts passwordless connections and relies on private directory permissions. Keep it accessible only to the test user. The embedded API starts no listener.
+Use trusted SQL and synthetic data. TCP binds to 127.0.0.1 with a generated password by default. Use synthetic credentials because the test server has no TLS. The optional Unix socket accepts passwordless connections and relies on private directory permissions. Keep it accessible only to the test user. The embedded API starts no listener.
 
 Install the embedded API from [npm](https://www.npmjs.com/package/mylitedb). [GitHub Releases](https://github.com/Lior-Altarescu/mylitedb/releases) provide versioned archives and SHA256SUMS. Download the checksums alongside either archive and run `sha256sum -c SHA256SUMS --ignore-missing`. Release checks cover credentials, personal email addresses, certificates and local paths in source files and compiled assets.
 

@@ -16,11 +16,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
-for version in 9.7.4 26.7.0 26.10.0; do
+for version in 8.4.10 9.7.4 26.7.0 26.10.0; do
   root="$base/$version"
   socket="$scratch/$version.s"
   args=(--no-defaults "--basedir=$root" "--datadir=$scratch/$version" --skip-networking
-        --mysqlx=OFF --skip-log-bin --secure-file-priv=NULL --innodb-buffer-pool-size=48M
+        --event-scheduler=OFF --mysqlx=OFF --skip-log-bin --secure-file-priv=NULL --innodb-buffer-pool-size=48M
         --innodb-flush-log-at-trx-commit=2)
   log="$scratch/$version.log"
   "$root/bin/mysqld" "${args[@]}" --initialize-insecure >"$log" 2>&1 || { cat "$log"; exit 1; }
@@ -43,13 +43,16 @@ node database-live.mjs "$scratch" "$driver"
 node changes-live.mjs "$scratch" "$driver"
 node next-live.mjs "$scratch" "$driver"
 cargo build --locked --release --manifest-path wire/Cargo.toml
-timeout 90 node wire-live.mjs "$scratch" "$driver" "${CARGO_TARGET_DIR:-wire/target}/release/mylite-wire"
+node server-live.mjs "$scratch" "$driver" "${CARGO_TARGET_DIR:-wire/target}/release/mylite-wire"
+node workload-live.mjs "$scratch" "$driver" "${CARGO_TARGET_DIR:-wire/target}/release/mylite-wire"
+node concurrency-live.mjs "$scratch" "$driver" "${CARGO_TARGET_DIR:-wire/target}/release/mylite-wire"
+timeout 120 node wire-live.mjs "$scratch" "$driver" "${CARGO_TARGET_DIR:-wire/target}/release/mylite-wire"
 # Optional upstream regression and client suites. Use only on the disposable servers above.
 if [[ -n ${MYLITE_MATH_TEST:-} ]]; then
   node release-live.mjs "$scratch" "$driver" "$MYLITE_MATH_TEST"
 fi
 if [[ -n ${MYLITE_ORM_DIR:-} ]]; then
-  for version in 9.7.4 26.7.0 26.10.0; do
+  for version in 8.4.10 9.7.4 26.7.0 26.10.0; do
     "$base/$version/bin/mysql" --no-defaults --socket="$scratch/$version.s" -uroot -e "CREATE DATABASE IF NOT EXISTS ddl_test"
   done
   timeout 120 node integration/orm.mjs "$scratch" "$MYLITE_ORM_DIR" "${CARGO_TARGET_DIR:-wire/target}/release/mylite-wire"

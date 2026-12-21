@@ -1,8 +1,11 @@
+mod admin;
 mod collation;
 mod diagnostics;
 mod document;
 mod expr;
 mod functions;
+mod gtid;
+pub use gtid::PENDING as GTID_WAIT_PENDING;
 mod numbers;
 mod online;
 mod prepared;
@@ -29,6 +32,7 @@ use wasm_bindgen::prelude::*;
 
 #[derive(Clone, Copy, Default)]
 enum Version {
+    V84,
     V97,
     V267,
     #[default]
@@ -37,6 +41,7 @@ enum Version {
 impl Version {
     fn release(self) -> &'static str {
         match self {
+            Self::V84 => "8.4.10",
             Self::V97 => "9.7.4",
             Self::V267 => "26.7.0",
             Self::V2610 => "26.10.0",
@@ -47,7 +52,10 @@ type Result<T> = std::result::Result<T, String>;
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 #[derive(Default, Clone)]
 pub struct Database {
+    server: admin::Server,
     blocker: Option<u32>,
+    wait_elapsed: Option<std::time::Duration>,
+    lock_timeout: Option<u32>,
     advisory: std::cell::OnceCell<session::Advisory>,
     wire_columns: bool,
     manual_commit: bool,
@@ -502,7 +510,15 @@ impl Database {
                 self.tables.insert_mut(n, copy);
                 Ok(json!({"affectedRows":0}))
             }
-            Statement::CreateTable(c) => {
+            Statement::CreateTable(mut c) => {
+                // MySQL 8.4 parses inline REFERENCES without installing a constraint.
+                if matches!(self.version, Version::V84) {
+                    for column in &mut c.columns {
+                        column
+                            .options
+                            .retain(|opt| !matches!(opt.option, ColumnOption::ForeignKey { .. }));
+                    }
+                }
                 require(
                     !self.views.contains_key(&self.table_key(&c.name)?),
                     "1050 42S01 view exists",
@@ -689,10 +705,11 @@ impl Database {
     }
     pub fn for_version(version: &str) -> std::result::Result<Self, String> {
         let version = match version {
+            "8.4" => Version::V84,
             "9.7" => Version::V97,
             "26.7" => Version::V267,
             "26.10" => Version::V2610,
-            _ => return Err("expected MySQL 9.7, 26.7 or 26.10".into()),
+            _ => return Err("expected MySQL 8.4, 9.7, 26.7 or 26.10".into()),
         };
         Ok(Self {
             version,
@@ -708,6 +725,7 @@ impl Database {
         }
 
         Self {
+            server: self.server.fork(),
             triggers: self.triggers.clone(),
             routines: self.routines.clone(),
             procedures: self.procedures.clone(),
@@ -732,10 +750,12 @@ impl Database {
         self.connect()
     }
     pub fn reset(&mut self) {
+        self.server.reset_roles();
         if let Some(locks) = self.advisory.get_mut() {
             locks.reset()
         }
         self.manual_commit = false;
+        self.lock_timeout = None;
         self.cache.reset();
         self.abort();
         self.refresh();

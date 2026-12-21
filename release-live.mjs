@@ -49,7 +49,7 @@ function* randomWrites(seed) {
     yield "SELECT f.id,f.n,m.n FROM fuzz f LEFT JOIN mirror m ON f.id=m.id ORDER BY f.id";
   }
 }
-for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
+for (const v of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
   const c = await mysql.createConnection({
     user: "root",
     socketPath: process.argv[2] + "/" + v + ".s",

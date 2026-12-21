@@ -24,7 +24,12 @@ impl Column {
         }
         if matches!(
             self.kind,
-            DataType::Char(_) | DataType::Varchar(_) | DataType::Text
+            DataType::Char(_)
+                | DataType::Varchar(_)
+                | DataType::Text
+                | DataType::TinyText
+                | DataType::MediumText
+                | DataType::LongText
         ) {
             if let Text(s) = v {
                 if self.collation.starts_with("ascii_") {
@@ -143,6 +148,9 @@ impl Column {
             }
             (
                 DataType::Text
+                | DataType::TinyText
+                | DataType::MediumText
+                | DataType::LongText
                 | DataType::Blob(_)
                 | DataType::Datetime(_)
                 | DataType::Time(..)
@@ -306,6 +314,9 @@ impl Table {
                         | DataType::Bool
                         | DataType::Boolean
                         | DataType::Text
+                        | DataType::TinyText
+                        | DataType::MediumText
+                        | DataType::LongText
                         | DataType::Varchar(Some(CharacterLength::IntegerLength {
                             length: 1..,
                             ..
@@ -580,6 +591,9 @@ impl Table {
         let string = matches!(
             self.columns[i].kind,
             DataType::Text
+                | DataType::TinyText
+                | DataType::MediumText
+                | DataType::LongText
                 | DataType::Varchar(_)
                 | DataType::Enum(_, _)
                 | DataType::Char(_)
@@ -598,7 +612,12 @@ impl Table {
         }
         let key = if matches!(
             self.columns[i].kind,
-            DataType::Varchar(_) | DataType::Char(_) | DataType::Text
+            DataType::Varchar(_)
+                | DataType::Char(_)
+                | DataType::Text
+                | DataType::TinyText
+                | DataType::MediumText
+                | DataType::LongText
         ) {
             v.with_mode(&self.columns[i].collation)
         } else {
@@ -654,13 +673,21 @@ impl Table {
             if row[i] == Null && c.required {
                 return Err(format!("1048 23000 Column '{}' cannot be null", c.name));
             }
-            if let (
-                DataType::Varchar(Some(CharacterLength::IntegerLength { length, .. }))
-                | DataType::Char(Some(CharacterLength::IntegerLength { length, .. })),
-                Text(s),
-            ) = (&c.kind, &mut row[i])
-            {
-                if let Some((cut, _)) = s.char_indices().nth(*length as usize) {
+            if let Text(s) = &mut row[i] {
+                let cut = match &c.kind {
+                    DataType::Varchar(Some(CharacterLength::IntegerLength { length, .. }))
+                    | DataType::Char(Some(CharacterLength::IntegerLength { length, .. })) => {
+                        s.char_indices().nth(*length as usize).map(|(i, _)| i)
+                    }
+                    // The TEXT family limits encoded bytes. Truncation must preserve UTF-8.
+                    DataType::TinyText if s.len() > 255 => Some(s.floor_char_boundary(255)),
+                    DataType::Text if s.len() > 65535 => Some(s.floor_char_boundary(65535)),
+                    DataType::MediumText if s.len() > 16777215 => {
+                        Some(s.floor_char_boundary(16777215))
+                    }
+                    _ => None,
+                };
+                if let Some(cut) = cut {
                     if !d.relaxed {
                         return Err(format!(
                             "1406 22001 Data too long for column '{}' at row {}",
@@ -1128,6 +1155,15 @@ impl Table {
     }
     // Apply only this transaction's writes over a more recent committed root.
     pub(crate) fn merge_rows(&self, base: &Table, latest: &Table) -> Result<Table> {
+        self.overlay_rows(base, latest, true)
+    }
+    // Project a transaction's own changes onto its original consistent read view.
+    pub(crate) fn overlay_rows(
+        &self,
+        base: &Table,
+        latest: &Table,
+        check_conflicts: bool,
+    ) -> Result<Table> {
         const STALE: &str = "1213 40001 concurrent modification, retry transaction";
         require(
             std::rc::Rc::ptr_eq(
@@ -1143,8 +1179,13 @@ impl Table {
         };
         for (id, old) in base.rows.iter() {
             if changed(Some(old), self.rows.get(id)) {
-                require(!changed(Some(old), latest.rows.get(id)), STALE)?;
-                merged.remove_row(*id)?;
+                require(
+                    !check_conflicts || !changed(Some(old), latest.rows.get(id)),
+                    STALE,
+                )?;
+                if latest.rows.contains_key(id) {
+                    merged.remove_row(*id)?;
+                }
             }
         }
         for (id, row) in self.rows.iter() {

@@ -1,4 +1,4 @@
-export type Version = "9.7" | "26.7" | "26.10";
+export type Version = "8.4" | "9.7" | "26.7" | "26.10";
 export type Parameter = string | number | boolean | null;
 export type JsonValue =
   Parameter | JsonValue[] | { [field: string]: JsonValue };

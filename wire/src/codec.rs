@@ -1,5 +1,5 @@
 use super::*;
-pub fn write_packet(w: &mut UnixStream, seq: u8, p: &[u8]) -> io::Result<()> {
+pub fn write_packet(w: &mut impl Write, seq: u8, p: &[u8]) -> io::Result<()> {
     if p.len() >= 0xffffff {
         return Err(io::Error::other("packet too large"));
     }
@@ -8,20 +8,22 @@ pub fn write_packet(w: &mut UnixStream, seq: u8, p: &[u8]) -> io::Result<()> {
     w.write_all(&h)?;
     w.write_all(p)
 }
-pub fn greeting(version: &str, id: u32) -> Vec<u8> {
+pub fn greeting(version: &str, id: u32, salt: &[u8]) -> Vec<u8> {
     // Protocol 4.1, UTF-8, one database, secure connection, plugin auth.
     let caps = 1u32 | 2 | 4 | 8 | 512 | 8192 | 32768 | 524288;
     let mut p = vec![10];
     p.extend(version.as_bytes());
     p.push(0);
     p.extend(id.to_le_bytes());
-    p.extend(b"mylite01\0");
+    p.extend(&salt[..8]);
+    p.push(0);
     p.extend((caps as u16).to_le_bytes());
     p.extend([45, 2, 0]);
     p.extend(((caps >> 16) as u16).to_le_bytes());
     p.push(21);
     p.extend([0; 10]);
-    p.extend(b"private_test\0caching_sha2_password\0");
+    p.extend(&salt[8..]);
+    p.extend(b"\0caching_sha2_password\0");
     p
 }
 pub struct Reader<'a>(pub &'a [u8]);

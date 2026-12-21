@@ -1,7 +1,7 @@
 import { MyLiteDB } from "./index.mjs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-for (const version of ["9.7", "26.7", "26.10"]) {
+for (const version of ["8.4", "9.7", "26.7", "26.10"]) {
   const db = new MyLiteDB({ version });
   const { sql, accepted } = JSON.parse(
     readFileSync(new URL("./strict-" + version + ".json", import.meta.url)),

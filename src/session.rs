@@ -59,11 +59,13 @@ impl Database {
             owner: Rc::new(()),
             locks: self.advisory.get_or_init(Advisory::default).locks.clone(),
         });
+        other.server = self.server.session();
         other.catalog = None;
         other.connection_collation = None;
         other.manual_commit = false;
         other.zone = None;
         other.read_committed = false;
+        other.lock_timeout = Some(self.lock_wait_seconds());
         other.relaxed = false;
         other.mode = None;
         other.shared = Some(Session::fresh(hub, other.session_id));
@@ -175,6 +177,15 @@ impl Database {
         ))
     }
     pub(super) fn command(&mut self, c: Command, args: &[Value], arrays: bool) -> Result<Value> {
+        if self.blocker.is_none() && self.wait_elapsed.is_none() {
+            self.server.count(&c)
+        }
+        self.server.observe(self);
+        if let Command::Admin(t) = c {
+            require(args.is_empty(), "unexpected parameters")?;
+            return self.admin(&t, arrays);
+        }
+        self.authorize(&c)?;
         self.blocker = None;
         if let Command::Warnings(request) = c {
             require(args.is_empty(), "unused parameters")?;
@@ -186,6 +197,7 @@ impl Database {
             self.has_error = false;
         }
         let result = self.execute_command(c, args, arrays);
+        self.server.observe(self);
         if reading {
             self.warnings.clear();
             self.has_error = false;
@@ -290,6 +302,10 @@ impl Database {
             draft.refresh()
         }
         let finishing = matches!(&c, Command::Sql(Statement::Commit { .. }, _));
+        // A role change can make this node read-only during an open transaction.
+        if finishing && self.shared.as_ref().is_some_and(|s| s.dirty) {
+            self.check_write()?
+        }
         let aborting = matches!(
             &c,
             Command::Sql(
@@ -300,7 +316,24 @@ impl Database {
                 _
             )
         );
-        if active && !aborting && (draft.read_committed || finishing) {
+        let consistent = active
+            && !locking
+            && !draft.read_committed
+            && matches!(&c, Command::Sql(Statement::Query(_), _));
+        let current = locking
+            || matches!(
+                &c,
+                Command::Sql(
+                    Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_),
+                    _
+                )
+            );
+        let initial = consistent
+            && draft
+                .transaction
+                .as_ref()
+                .is_some_and(|tx| tx.view.is_none());
+        if active && !aborting && (draft.read_committed || finishing || current || initial) {
             if let Some(session) = &draft.shared {
                 let hub = session.hub.borrow();
                 if session.revision != hub.revision {
@@ -323,7 +356,15 @@ impl Database {
         let mut share = false;
         let mut nowait = false;
         let mut range = None;
-        let original = if locking {
+        let original = if consistent {
+            let tables = draft.tables.clone();
+            draft.tables = draft
+                .transaction
+                .as_mut()
+                .unwrap()
+                .consistent(&tables, draft.shared.as_ref().is_some_and(|s| s.dirty))?;
+            Some(tables)
+        } else if locking {
             Some(draft.tables.clone())
         } else {
             None
@@ -569,5 +610,32 @@ impl Advisory {
                 Num(1)
             }
         })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Database {
+    pub fn committed_revision(&self) -> (u64, u64) {
+        (
+            self.shared.as_ref().map_or(0, |s| s.hub.borrow().revision),
+            self.account_revision(),
+        )
+    }
+    // Install one persistent committed image without replacing session-local state.
+    pub fn apply_commit(&mut self, image: &Self) -> Result<()> {
+        let session = self.shared.as_ref().ok_or("server requires a hub")?;
+        let mut hub = session.hub.borrow_mut();
+        hub.committed.tables = image.tables.clone();
+        hub.committed.views = image.views.clone();
+        hub.committed.schemas = image.schemas.clone();
+        hub.committed.triggers = image.triggers.clone();
+        hub.committed.procedures = image.procedures.clone();
+        hub.committed.routines = image.routines.clone();
+        hub.revision += 1;
+        self.replicate_accounts(image);
+        Ok(())
+    }
+    pub fn set_connection_id(&mut self, id: u32) {
+        self.session_id = id;
     }
 }

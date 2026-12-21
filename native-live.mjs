@@ -230,4 +230,4 @@ async function compare(version) {
   }
 }
 
-await Promise.all(["9.7.4", "26.7.0", "26.10.0"].map(compare));
+await Promise.all(["8.4.10", "9.7.4", "26.7.0", "26.10.0"].map(compare));

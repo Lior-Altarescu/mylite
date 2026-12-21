@@ -115,6 +115,9 @@ impl Database {
     }
     pub(crate) fn metadata(&self, kind: &str) -> Result<Table> {
         let mut rows = vec![];
+        if let Some(table) = self.system_table(kind)? {
+            return Ok(table);
+        }
         let columns: &[&str] = match kind.to_ascii_uppercase().as_str() {
             "SCHEMATA" => {
                 rows.push(vec![Text("ddl_test".into())]);
@@ -285,6 +288,9 @@ impl Database {
                                 DataType::Varchar(_)
                                     | DataType::Char(_)
                                     | DataType::Text
+                                    | DataType::TinyText
+                                    | DataType::MediumText
+                                    | DataType::LongText
                                     | DataType::Enum(..)
                                     | DataType::Set(_)
                             ) {
@@ -635,6 +641,9 @@ impl Table {
                             DataType::Char(_)
                             | DataType::Varchar(_)
                             | DataType::Text
+                            | DataType::TinyText
+                            | DataType::MediumText
+                            | DataType::LongText
                             | DataType::Enum(..)
                             | DataType::Set(..) => json!(c.collation),
                             _ => Value::Null,
@@ -667,7 +676,25 @@ impl Database {
             .next()?
             .trim_start_matches('@')
             .to_ascii_lowercase();
+        if name == "innodb_lock_wait_timeout" && !key.to_ascii_lowercase().starts_with("@@global.")
+        {
+            return Some(Num(self.lock_wait_seconds().into()));
+        }
+        if let Some(cell) = self.server.variable(&name) {
+            return Some(cell);
+        }
+        if key.to_ascii_lowercase().starts_with("@@global.") {
+            match name.as_str() {
+                "transaction_isolation" => return Some(Text("REPEATABLE-READ".into())),
+                "autocommit" => return Some(Num(1)),
+                "time_zone" => return Some(Text("SYSTEM".into())),
+                "sql_mode" => return Some(Text(diagnostics::DEFAULT_MODE.into())),
+                "collation_connection" => return Some(Text(collation::DEFAULT.into())),
+                _ => {}
+            }
+        }
         Some(match name.as_str() {
+            "hostname" => Text("localhost".into()),
             "socket" => Text(self.socket.clone().unwrap_or_default()),
             "lower_case_table_names" => Num(0),
             "max_allowed_packet" => Num(67108864),
@@ -705,7 +732,7 @@ impl Database {
             "version_compile_machine" => Text("x86_64".into()),
             "version_compile_os" => Text("Linux".into()),
             "version_compile_zlib" => Text("1.3.2".into()),
-            "version_with_update" if !matches!(self.version, Version::V267) => {
+            "version_with_update" if !matches!(self.version, Version::V267 | Version::V84) => {
                 Text(format!("{}.0", self.version.release()))
             }
             "time_zone" => Text(self.zone.clone().unwrap_or_else(|| "SYSTEM".into())),

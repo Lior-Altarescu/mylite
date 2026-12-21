@@ -1,23 +1,30 @@
-// Local test transport. The private directory is the access boundary.
+// Local test transport. Unix sockets use a private directory and TCP uses authenticated loopback.
 // Socket workers move packets only. A single owner interleaves database sessions.
 use mylite::Database;
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::{fs::DirBuilderExt, net::UnixListener};
 use std::{
     collections::HashMap,
+    io::BufRead,
     io::{self, Read, Write},
-    os::unix::{
-        fs::DirBuilderExt,
-        net::{UnixListener, UnixStream},
-    },
-    path::PathBuf,
+    net::{Shutdown, TcpListener, TcpStream},
+    sync::atomic::{AtomicU32, Ordering},
     sync::mpsc,
     thread,
 };
+mod cluster;
 mod codec;
+use cluster::{Cluster, Node};
 use codec::*;
 type Result<T> = std::result::Result<T, String>;
 type Packets = Vec<Vec<u8>>;
 struct Client {
+    reply: mpsc::SyncSender<Packets>,
+    node: usize,
+    socket: Option<TcpStream>,
+    salt: [u8; 20],
+    switched: Option<(String, String)>,
     db: Database,
     types: HashMap<u32, Vec<u16>>,
     ready: bool,
@@ -27,26 +34,46 @@ impl Client {
     fn status(&self) -> u16 {
         u16::from(self.db.in_transaction()) | (u16::from(self.db.autocommit()) << 1)
     }
-    fn request(&mut self, data: &[u8]) -> Result<Packets> {
+    fn request(&mut self, data: &[u8], cluster: &mut Cluster) -> Result<Packets> {
         let mut input = Reader(data);
         if !self.ready {
+            if let Some((name, schema)) = self.switched.take() {
+                self.db.login(&name, &self.salt, data)?;
+                self.use_schema(&schema)?;
+                self.ready = true;
+                return Ok(vec![vec![1, 3], ok(0, 0, self.status())]);
+            }
             let flags = input.number(4)?;
             input.take(4)?;
             let charset = input.number(1)? as u8;
             input.take(23)?;
             self.db.configure_client(flags & 2 != 0, charset);
             self.found_rows = flags & 2 != 0;
-            input.string0()?;
+            let name = input.string0()?;
             let size = input.number(1)? as usize;
-            if size != 0 && !(size == 1 && input.number(1)? == 0) {
+            let password = input.take(size)?;
+            let schema = if flags & 8 != 0 { input.string0()? } else { "" };
+            let tcp = cluster.0[self.node].port != 0;
+            if tcp {
+                if size == 20 {
+                    self.switched = Some((name.into(), schema.into()));
+                    let mut switch = b"\xfecaching_sha2_password\0".to_vec();
+                    switch.extend(self.salt);
+                    switch.push(0);
+                    return Ok(vec![switch]);
+                }
+                self.db.login(name, &self.salt, password)?;
+            } else if !password.is_empty() && password != [0] {
                 return Err("1045 28000 Test socket accepts no password".into());
             }
-            if flags & 8 != 0 {
-                let schema = input.string0()?;
-                self.use_schema(schema)?;
-            }
+            self.use_schema(schema)?;
             self.ready = true;
-            return Ok(vec![ok(0, 0, self.status())]);
+            let mut packets = vec![];
+            if tcp && size > 0 {
+                packets.push(vec![1, 3])
+            }
+            packets.push(ok(0, 0, self.status()));
+            return Ok(packets);
         }
         let cmd = input.number(1)?;
         let mut result = match cmd {
@@ -54,7 +81,15 @@ impl Client {
                 self.use_schema(input.text()?)?;
                 json!({})
             }
-            3 => self.db.execute(input.text()?, &[])?,
+            3 => match cluster.command(
+                self.node,
+                input.text()?,
+                self.db.is_admin(),
+                self.db.monitor_replication(),
+            )? {
+                Some(result) => result,
+                None => self.db.execute(input.text()?, &[])?,
+            },
             14 => json!({}),
             31 => {
                 self.db.reset();
@@ -145,23 +180,36 @@ impl Client {
         if n.is_empty() {
             Ok(())
         } else {
+            self.db.check_schema(n)?;
             self.db.use_schema(n)
         }
     }
 }
 enum Request {
-    Connect(u32),
-    Packet(u32, Vec<u8>, mpsc::SyncSender<Packets>),
+    Connect(
+        u32,
+        usize,
+        [u8; 20],
+        Option<TcpStream>,
+        mpsc::SyncSender<Packets>,
+    ),
+    Control(Value),
+    Stop,
+    Packet(u32, Vec<u8>),
     Close(u32),
 }
 fn worker(
-    mut stream: UnixStream,
+    mut stream: impl Read + Write,
+    salt: [u8; 20],
     id: u32,
     version: &str,
     tx: &mpsc::SyncSender<Request>,
+    rx: mpsc::Receiver<Packets>,
 ) -> io::Result<()> {
-    write_packet(&mut stream, 0, &greeting(version, id))?;
+    write_packet(&mut stream, 0, &greeting(version, id, &salt))?;
+    let mut stream = io::BufReader::new(stream);
     let mut handshake = true;
+    let mut output = Vec::with_capacity(4096);
     loop {
         let mut header = [0; 4];
         stream.read_exact(&mut header)?;
@@ -174,57 +222,187 @@ fn worker(
         if !handshake && body[0] == 1 {
             return Ok(());
         }
-        let (reply, rx) = mpsc::sync_channel(1);
-        if tx.send(Request::Packet(id, body, reply)).is_err() {
+
+        if tx.send(Request::Packet(id, body)).is_err() {
             return Ok(());
         }
         let Ok(packets) = rx.recv() else {
             return Ok(());
         };
         let failed = packets.first().is_some_and(|p| p.first() == Some(&255));
+        // Coalesce the headers, metadata and rows of short results into one send.
+        // Bound the staging buffer when callers request large tables.
+        output.clear();
         for (i, p) in packets.iter().enumerate() {
-            write_packet(
-                &mut stream,
-                header[3].wrapping_add(1).wrapping_add(i as u8),
-                p,
-            )?;
+            let seq = header[3].wrapping_add(1).wrapping_add(i as u8);
+            if output.len() + 4 + p.len() > 65536 {
+                stream.get_mut().write_all(&output)?;
+                output.clear();
+            }
+            if p.len() > 65532 {
+                write_packet(stream.get_mut(), seq, p)?
+            } else {
+                write_packet(&mut output, seq, p)?
+            }
         }
+        stream.get_mut().write_all(&output)?;
         if handshake && failed {
             return Ok(());
         }
-        handshake = false;
+        handshake = handshake && packets.first().is_some_and(|p| p.first() == Some(&254));
     }
+}
+fn accept<T: Read + Write + Send + 'static>(
+    stream: T,
+    socket: Option<TcpStream>,
+    node: usize,
+    release: &'static str,
+    tx: mpsc::SyncSender<Request>,
+) {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut salt = [0; 20];
+    if getrandom::fill(&mut salt).is_err() {
+        return;
+    }
+    for b in &mut salt {
+        if *b == 0 {
+            *b = 1
+        }
+    }
+    let (reply, rx) = mpsc::sync_channel(1);
+    if tx
+        .send(Request::Connect(id, node, salt, socket, reply))
+        .is_err()
+    {
+        return;
+    }
+    thread::spawn(move || {
+        let _ = worker(stream, salt, id, release, &tx, rx);
+        let _ = tx.send(Request::Close(id));
+    });
 }
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
-    let path =
-        PathBuf::from(args.next().ok_or_else(|| {
-            io::Error::other("usage: mylite-wire NEW_DIRECTORY [9.7|26.7|26.10]")
-        })?);
-    let mut root =
-        Database::for_version(&args.next().unwrap_or("26.10".into())).map_err(io::Error::other)?;
-    let release = root.release_name();
-    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-    let socket = path.join("mysql.sock");
-    root.set_socket(socket.display().to_string());
-    let listener = UnixListener::bind(&socket)?;
-    println!("{}", socket.display());
+    let first = args
+        .next()
+        .ok_or_else(|| io::Error::other("usage: mylite-wire --tcp | NEW_DIRECTORY [profile]"))?;
     let (tx, rx) = mpsc::sync_channel(64);
-    thread::spawn(move || {
-        for (i, stream) in listener.incoming().enumerate() {
-            let Ok(stream) = stream else { continue };
-            let id = i as u32 + 1;
-            let tx = tx.clone();
-            if tx.send(Request::Connect(id)).is_err() {
-                break;
+    let mut cluster = Cluster(vec![]);
+    if first == "--tcp" {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        let config: Value =
+            serde_json::from_str(&line).map_err(|_| io::Error::other("Invalid configuration"))?;
+        let get = |key: &str| {
+            config[key]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Missing configuration"))
+        };
+        let user = get("user")?;
+        let password = get("password")?;
+        let database = get("database")?;
+        let dual = config["coPrimary"] == true;
+        let replicas = config["replicas"].as_u64().unwrap_or(0);
+        if user.is_empty()
+            || password.is_empty()
+            || replicas > 32
+            || dual && replicas == 0
+            || database.is_empty()
+            || database.contains(['\0', '`'])
+        {
+            return Err(io::Error::other("Invalid server settings"));
+        }
+        let mut seed = Database::for_version(get("version")?).map_err(io::Error::other)?;
+        seed.configure_server(user, password, 0, 1);
+        if database != "ddl_test" {
+            seed.execute(&format!("CREATE DATABASE `{database}`"), &[])
+                .map_err(io::Error::other)?;
+        }
+        seed.use_schema(database).map_err(io::Error::other)?;
+        if let Some(sql) = config["initSql"]
+            .as_str()
+            .filter(|sql| !sql.trim().is_empty())
+        {
+            if seed.exec(sql, false).is_err() || seed.in_transaction() {
+                // Never reflect SQL (potentially containing credentials) to stderr.
+                println!(
+                    "{}",
+                    json!({"error":"Initialization SQL failed or left an open transaction"})
+                );
+                return Ok(());
             }
+        }
+        seed.reset();
+        let mut ports = vec![];
+        for i in 0..=replicas as usize {
+            let port = if i == 0 {
+                u16::try_from(config["port"].as_u64().unwrap_or(0)).map_err(io::Error::other)?
+            } else {
+                0
+            };
+            let listener = TcpListener::bind(("127.0.0.1", port))?;
+            let port = listener.local_addr()?.port();
+            ports.push(port);
+            let db = seed.fork();
+            db.set_endpoint(port, i + 1);
+            let release = db.release_name();
+            cluster
+                .0
+                .push(Node::new(db, port, i, dual).map_err(io::Error::other)?);
+            let tx = tx.clone();
             thread::spawn(move || {
-                let _ = worker(stream, id, release, &tx);
-                let _ = tx.send(Request::Close(id));
+                for stream in listener.incoming().flatten() {
+                    let _ = stream.set_nodelay(true);
+                    if let Ok(handle) = stream.try_clone() {
+                        accept(stream, Some(handle), i, release, tx.clone())
+                    }
+                }
             });
         }
-    });
-    let mut sessions = HashMap::new();
+        println!("{}", json!({"ports":ports}));
+        thread::spawn(move || {
+            for line in io::stdin()
+                .lock()
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                if let Ok(id) = serde_json::from_str(&line) {
+                    if tx.send(Request::Control(id)).is_err() {
+                        return;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let _ = tx.send(Request::Stop);
+        });
+    } else {
+        #[cfg(not(unix))]
+        return Err(io::Error::other("Use --tcp on this platform"));
+        #[cfg(unix)]
+        {
+            let path = std::path::PathBuf::from(first);
+            let mut root = Database::for_version(&args.next().unwrap_or("26.10".into()))
+                .map_err(io::Error::other)?;
+            let release = root.release_name();
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            let socket = path.join("mysql.sock");
+            root.set_socket(socket.display().to_string());
+            let listener = UnixListener::bind(&socket)?;
+            cluster
+                .0
+                .push(Node::new(root, 0, 0, false).map_err(io::Error::other)?);
+            println!("{}", socket.display());
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    accept(stream, None, 0, release, tx.clone())
+                }
+            });
+        }
+    }
+    cluster.drain();
+    let mut sessions: HashMap<u32, Client> = HashMap::new();
     let mut waiting = Vec::new();
     loop {
         let req = if waiting.is_empty() {
@@ -236,19 +414,52 @@ fn main() -> io::Result<()> {
             match rx.recv_timeout(std::time::Duration::from_millis(25)) {
                 Ok(r) => r,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    waiting = dispatch(waiting, &mut sessions);
+                    cluster.tick();
+                    waiting = dispatch(waiting, &mut sessions, &mut cluster);
                     continue;
                 }
                 Err(_) => break,
             }
         };
+        cluster.tick();
         match req {
-            Request::Connect(id) => {
-                let mut db = root.session().map_err(io::Error::other)?;
+            Request::Stop => break,
+            Request::Control(control) => {
+                let id = control["id"].as_u64().unwrap_or(u64::MAX) as usize;
+                let action = control["action"].as_str().unwrap_or("");
+                let result = cluster.control(id, action, control["value"].as_u64().unwrap_or(0));
+                if result.is_ok() && matches!(action, "crash" | "restart" | "reseed") {
+                    // Dropping the session releases its row locks and uncommitted writes.
+                    sessions.retain(|_, client| {
+                        if client.node != id {
+                            return true;
+                        }
+                        if let Some(socket) = &client.socket {
+                            let _ = socket.shutdown(Shutdown::Both);
+                        }
+                        false
+                    });
+                }
+                println!("{}", json!({"error":result.err()}))
+            }
+            Request::Connect(id, node, salt, socket, reply) => {
+                if !cluster.0[node].online {
+                    if let Some(socket) = socket {
+                        let _ = socket.shutdown(Shutdown::Both);
+                    }
+                    continue;
+                }
+                let mut db = cluster.0[node].db.session().map_err(io::Error::other)?;
                 db.enable_wire_columns();
+                db.set_connection_id(id);
                 sessions.insert(
                     id,
                     Client {
+                        reply,
+                        node,
+                        socket,
+                        salt,
+                        switched: None,
                         db,
                         types: HashMap::new(),
                         ready: false,
@@ -259,16 +470,21 @@ fn main() -> io::Result<()> {
             Request::Close(id) => {
                 sessions.remove(&id);
             }
-            Request::Packet(id, p, reply) => {
+            Request::Packet(id, p) => {
                 waiting.push(Pending {
                     id,
                     packet: p,
-                    reply,
-                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    started: None,
+                    deadline: std::time::Instant::now()
+                        + std::time::Duration::from_secs(
+                            sessions
+                                .get(&id)
+                                .map_or(50, |c| c.db.lock_wait_seconds() as u64),
+                        ),
                 });
             }
         }
-        waiting = dispatch(waiting, &mut sessions);
+        waiting = dispatch(waiting, &mut sessions, &mut cluster);
     }
     Ok(())
 }
@@ -276,16 +492,41 @@ fn main() -> io::Result<()> {
 struct Pending {
     id: u32,
     packet: Vec<u8>,
-    reply: mpsc::SyncSender<Packets>,
+
+    started: Option<std::time::Instant>,
     deadline: std::time::Instant,
 }
-fn dispatch(mut requests: Vec<Pending>, sessions: &mut HashMap<u32, Client>) -> Vec<Pending> {
+fn dispatch(
+    mut requests: Vec<Pending>,
+    sessions: &mut HashMap<u32, Client>,
+    cluster: &mut Cluster,
+) -> Vec<Pending> {
     let mut waiting = vec![];
-    for request in requests.drain(..) {
+    for mut request in requests.drain(..) {
         let Some(client) = sessions.get_mut(&request.id) else {
             continue;
         };
-        let mut result = client.request(&request.packet);
+        let node = client.node;
+        let before = cluster.0[node].db.committed_revision();
+        let position = cluster.0[node].position();
+        client
+            .db
+            .set_wait_elapsed(request.started.map(|t| t.elapsed()));
+        let mut result = client.request(&request.packet, cluster);
+        client.db.set_wait_elapsed(None);
+        if result
+            .as_ref()
+            .is_err_and(|e| e == mylite::GTID_WAIT_PENDING)
+        {
+            request.started.get_or_insert_with(std::time::Instant::now);
+            waiting.push(request);
+            continue;
+        }
+        if before != cluster.0[node].db.committed_revision()
+            && position == cluster.0[node].position()
+        {
+            cluster.commit(node)
+        }
         if result.as_ref().is_err_and(|e| e.starts_with("1205 "))
             && std::time::Instant::now() < request.deadline
         {
@@ -312,7 +553,12 @@ fn dispatch(mut requests: Vec<Pending>, sessions: &mut HashMap<u32, Client>) -> 
                 continue;
             }
         }
-        let _ = request
+        if let Some(client) = sessions.get_mut(&request.id) {
+            if client.db.blocking_session().is_some() {
+                client.db.end_wait()
+            }
+        }
+        let _ = sessions[&request.id]
             .reply
             .send(result.unwrap_or_else(|e| vec![error(&e)]));
     }

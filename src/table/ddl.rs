@@ -248,7 +248,15 @@ impl Database {
                     for (&i, &j) in fk.fields.iter().zip(&fields) {
                         let a = &t.columns[i].kind;
                         let b = &parent.columns[j].kind;
-                        if matches!(a, DataType::Char(_) | DataType::Varchar(_) | DataType::Text) {
+                        if matches!(
+                            a,
+                            DataType::Char(_)
+                                | DataType::Varchar(_)
+                                | DataType::Text
+                                | DataType::TinyText
+                                | DataType::MediumText
+                                | DataType::LongText
+                        ) {
                             require(
                                 t.columns[i].collation == parent.columns[j].collation,
                                 "3780 HY000 incompatible foreign key collations",

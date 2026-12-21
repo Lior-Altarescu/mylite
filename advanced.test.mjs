@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 const references = JSON.parse(
   readFileSync(new URL("./server-reference.json", import.meta.url)),
 );
-for (const version of ["9.7", "26.7", "26.10"]) {
+for (const version of ["8.4", "9.7", "26.7", "26.10"]) {
   const ref = references[version];
   for (const ddl of [ref.original, ref.generated]) {
     const db = new MyLiteDB({ version });

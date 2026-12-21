@@ -55,7 +55,7 @@ impl Output {
             match name.as_str() {
                 "PI" => return Ok(Self::Constant(Real(rust_decimal::Decimal::new(3141593, 6)))),
                 "VERSION" => return Ok(Self::Constant(Text(db.version.release().into()))),
-                "VERSION_WITH_UPDATE" if !matches!(db.version, Version::V267) => {
+                "VERSION_WITH_UPDATE" if !matches!(db.version, Version::V267 | Version::V84) => {
                     return Ok(Self::Constant(Text(format!("{}.0", db.version.release()))))
                 }
                 "VERSION_WITH_UPDATE" => {
@@ -71,17 +71,27 @@ impl Output {
                         db.catalog.clone().unwrap_or_else(|| db.schema().to_owned()),
                     )))
                 }
+                "CURRENT_ROLE" => return Ok(Self::Constant(Text(db.server.current_roles()))),
+                "USER" | "CURRENT_USER" | "SESSION_USER" => {
+                    return Ok(Self::Constant(Text(db.server.identity())))
+                }
                 "CONNECTION_ID" => return Ok(Self::Constant(Num(db.session_id as i64))),
                 _ => {}
             }
         }
         if matches!(
             name.as_str(),
-            "GET_LOCK" | "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK"
+            "GTID_SUBSET"
+                | "WAIT_FOR_EXECUTED_GTID_SET"
+                | "GTID_SUBTRACT"
+                | "GET_LOCK"
+                | "RELEASE_LOCK"
+                | "IS_FREE_LOCK"
+                | "IS_USED_LOCK"
         ) {
             require(
                 s.is_empty() && f.over.is_none(),
-                "advisory locks need a scalar SELECT",
+                "function needs a scalar SELECT",
             )?;
             let FunctionArguments::List(list) = &f.args else {
                 return Err("expected parameters".into());
@@ -93,9 +103,18 @@ impl Output {
                     let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
                         return Err("expected expression".into());
                     };
+                    if matches!(e,Expr::Identifier(i) if i.value.starts_with("@@")) || matches!(e,Expr::CompoundIdentifier(parts) if parts[0].value.starts_with("@@")){
+                        return db.variable(&e.to_string()).ok_or("1193 HY000 Unknown system variable".into())
+                    }
                     Term::bind(e, s, params)?.eval(&[])
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if name == "WAIT_FOR_EXECUTED_GTID_SET" {
+                return Ok(Self::Constant(db.wait_gtid(&values)?));
+            }
+            if matches!(name.as_str(), "GTID_SUBSET" | "GTID_SUBTRACT") {
+                return Ok(Self::Constant(gtid::calculate(&name, &values)?));
+            }
             return Ok(Self::Constant(
                 db.advisory.get_or_init(session::Advisory::default).apply(
                     db.session_id,
@@ -479,7 +498,13 @@ impl Database {
             let mut system = self.catalog.is_some();
             if let TableFactor::Table { name, .. } = &mut factor {
                 if name.0.len() == 2 {
-                    system = name.0[0].value.eq_ignore_ascii_case("information_schema");
+                    system = matches!(
+                        name.0[0].value.to_ascii_lowercase().as_str(),
+                        "information_schema" | "mysql" | "performance_schema"
+                    );
+                    if system && !name.0[0].value.eq_ignore_ascii_case("information_schema") {
+                        name.0[1].value = format!("{}.{}", name.0[0].value, name.0[1].value);
+                    }
                     if system {
                         name.0.remove(0);
                     }
@@ -563,7 +588,15 @@ impl Database {
         }
         let mut outputs = projection(&hidden, &s.projection, &scope, self, args, arrays)?;
         let filter = if let Some(e) = &s.selection {
-            self.subterm(e, &scope, args)?
+            let mut filter = e.clone();
+            let _ = visit_expressions_mut(&mut filter, |expr| {
+                if matches!(expr,Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("CONNECTION_ID") && matches!(&f.args,FunctionArguments::List(a) if a.args.is_empty() && a.clauses.is_empty()) && f.over.is_none())
+                {
+                    *expr = Expr::Value(Literal::Number(self.session_id.to_string(), false));
+                }
+                std::ops::ControlFlow::<()>::Continue(())
+            });
+            self.subterm(&filter, &scope, args)?
         } else {
             Term::Const(Num(1))
         };
