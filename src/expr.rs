@@ -57,16 +57,17 @@ impl Cell {
 pub(crate) fn col(scope: &Scope, e: &Expr) -> Result<usize> {
     let (owner, name) = match e {
         Expr::Identifier(i) => (None, &i.value),
-        Expr::CompoundIdentifier(ids) if ids.len() == 3 && ids[0].value == "ddl_test" => {
-            (Some(&ids[1].value), &ids[2].value)
-        }
+        Expr::CompoundIdentifier(ids) if ids.len() == 3 => (Some(&ids[1].value), &ids[2].value),
         Expr::CompoundIdentifier(ids) if ids.len() == 2 => (Some(&ids[0].value), &ids[1].value),
         _ => return Err("expected column".into()),
     };
     let mut hits = scope.iter().enumerate().filter(|(_, (t, n))| {
         owner.map_or_else(
             || !t.starts_with('\0'),
-            |o| o == t.strip_prefix('\0').unwrap_or(t),
+            |o| {
+                let (db,table)=schema::parts(t.strip_prefix('\0').unwrap_or(t));
+                o==table && !matches!(e, Expr::CompoundIdentifier(ids) if ids.len()==3 && ids[0].value!=db)
+            },
         ) && n.eq_ignore_ascii_case(name)
     });
     let (i, _) = hits

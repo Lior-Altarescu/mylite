@@ -50,6 +50,7 @@ pub(super) fn normalize(kind: &DataType, t: &str) -> Result<String> {
     };
     require(p <= 6, "1426 42000 Too-big precision")?;
     let unit = 10u32.pow(9 - p as u32);
+    let rounding = if TRUNCATE.get() { 0 } else { unit / 2 };
     let suffix = |ns: u32| {
         if p == 0 {
             String::new()
@@ -59,7 +60,7 @@ pub(super) fn normalize(kind: &DataType, t: &str) -> Result<String> {
     };
     if matches!(kind, DataType::Time(..)) {
         let (h, m, s, n) = parts(t.strip_prefix('-').unwrap_or(t))?;
-        let n = (n + unit / 2) / unit * unit;
+        let n = (n + rounding) / unit * unit;
         let seconds = h * 3600 + m * 60 + s + (n / 1000000000) as i64;
         require(seconds <= 3020399, BAD)?;
         return Ok(format!(
@@ -72,7 +73,7 @@ pub(super) fn normalize(kind: &DataType, t: &str) -> Result<String> {
         ));
     }
     let mut d = datetime(t)?
-        .checked_add_signed(TimeDelta::nanoseconds((unit / 2) as i64))
+        .checked_add_signed(TimeDelta::nanoseconds(rounding as i64))
         .ok_or(BAD)?;
     require(d.year() <= 9999, BAD)?;
     if matches!(kind, DataType::Timestamp(..)) {
@@ -322,7 +323,9 @@ pub(super) fn interval(value: Cell, amount: Cell, unit: &str, subtract: bool) ->
 // Read the host clock lazily once per top-level statement. Nested triggers and
 // multiple rows in a batch INSERT must see the same timestamp.
 thread_local! {static START:std::cell::Cell<Option<NaiveDateTime>>=const{std::cell::Cell::new(None)};}
-pub(crate) fn begin_statement(zone: Option<&str>) {
+thread_local! {static TRUNCATE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub(crate) fn begin_statement(zone: Option<&str>, mode: Option<&str>) {
+    TRUNCATE.set(mode.is_some_and(|s| s.contains("TIME_TRUNCATE_FRACTIONAL")));
     OFFSET.with(|v| v.set(zone.and_then(offset).unwrap_or(0)));
     START.with(|t| t.set(None))
 }

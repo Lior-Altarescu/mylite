@@ -12,6 +12,7 @@ type Key = (String, u64);
 struct Hub {
     committed: Database,
     revision: u64,
+    ranges: Vec<(String, Term, Weak<u32>)>,
     locks: BTreeMap<Key, Weak<u32>>,
 }
 #[derive(Clone)]
@@ -44,12 +45,14 @@ impl Database {
             let hub = Rc::new(RefCell::new(Hub {
                 committed: self.fork(),
                 revision: 0,
+                ranges: vec![],
                 locks: Default::default(),
             }));
             self.shared = Some(Session::fresh(hub.clone(), self.session_id));
             hub
         };
         let mut other = hub.borrow().committed.fork();
+        other.selected = None;
         other.catalog = None;
         other.connection_collation = None;
         other.manual_commit = false;
@@ -63,6 +66,7 @@ impl Database {
     pub(super) fn refresh(&mut self) {
         if let Some(s) = &mut self.shared {
             let hub = s.hub.borrow();
+            self.schemas = hub.committed.schemas.clone();
             self.tables = hub.committed.tables.clone();
             self.views = hub.committed.views.clone();
             self.routines = hub.committed.routines.clone();
@@ -73,7 +77,11 @@ impl Database {
             s.owner = Rc::new(self.session_id);
         }
     }
-    fn locking_read(&mut self, q: &mut Query, args: &[Value]) -> Result<bool> {
+    fn locking_read(
+        &mut self,
+        q: &mut Query,
+        args: &[Value],
+    ) -> Result<(bool, Option<(String, Term)>)> {
         let [lock] = q.locks.as_slice() else {
             return Err("expected one lock".into());
         };
@@ -94,7 +102,7 @@ impl Database {
                 && s.projection.iter().all(|i| !i.to_string().contains('?')),
             "expected single table locking read",
         )?;
-        let (name, alias) = relation(&s.from[0].relation)?;
+        let (name, alias) = self.resolve_table(&s.from[0].relation)?;
         if skip {
             if let Some(session) = &self.shared {
                 let hub = session.hub.borrow();
@@ -144,7 +152,10 @@ impl Database {
         self.touched
             .extend(ids.into_iter().map(|id| (name.clone(), id)));
         q.locks.clear();
-        Ok(nowait)
+        Ok((
+            nowait,
+            (!self.read_committed && q.limit.is_none()).then_some((name, filter)),
+        ))
     }
     pub(super) fn command(&mut self, c: Command, args: &[Value], arrays: bool) -> Result<Value> {
         self.blocker = None;
@@ -223,7 +234,8 @@ impl Database {
             use Statement::*;
             let implicit_commit = matches!(
                 stmt,
-                AlterTable { .. }
+                CreateDatabase { .. }
+                    | AlterTable { .. }
                     | CreateIndex(_)
                     | Truncate { .. }
                     | Drop {
@@ -249,7 +261,7 @@ impl Database {
             }
         }
         collation::begin_statement(self.connection_collation);
-        temporal::begin_statement(self.zone.as_deref());
+        temporal::begin_statement(self.zone.as_deref(), self.mode.as_deref());
         let locking = matches!(&c,Command::Sql(Statement::Query(q),_) if !q.locks.is_empty());
         if self.shared.is_none() && !locking {
             return self.local_command(c, args, arrays);
@@ -291,6 +303,7 @@ impl Database {
             }
         }
         let mut nowait = false;
+        let mut range = None;
         let original = if locking {
             Some(draft.tables.clone())
         } else {
@@ -298,7 +311,7 @@ impl Database {
         };
         if let Command::Sql(Statement::Query(q), _) = &mut c {
             if locking {
-                nowait = draft.locking_read(q, args)?;
+                (nowait, range) = draft.locking_read(q, args)?;
             }
         }
         use Statement::*;
@@ -313,6 +326,7 @@ impl Database {
                     | SetNames { .. }
                     | SetNamesDefault {}
                     | ShowVariables { .. }
+                    | ShowDatabases { .. }
                     | ShowTables { .. }
                     | ShowCreate { .. }
                     | SetVariable { .. }
@@ -383,6 +397,22 @@ impl Database {
             let mut hub = s.hub.borrow_mut();
             hub.locks.retain(|_, owner| owner.strong_count() > 0);
             let owner = Rc::downgrade(&s.owner);
+            hub.ranges.retain(|(_, _, o)| o.strong_count() > 0);
+            // A predicate lock protects new matching rows and changes that
+            // bring an existing row into the range.
+            if !locking {
+                for (name, id) in &draft.touched {
+                    let Some(row) = draft.tables.get(name).and_then(|t| t.rows.get(id)) else {
+                        continue;
+                    };
+                    for (table, filter, other) in &hub.ranges {
+                        if name == table && !owner.ptr_eq(other) && filter.matches(row)? {
+                            self.blocker = other.upgrade().map(|id| *id);
+                            return Err("1205 HY000 Lock wait timeout exceeded".into());
+                        }
+                    }
+                }
+            }
             if let Some(other) = draft
                 .touched
                 .iter()
@@ -393,7 +423,7 @@ impl Database {
                 return Err(if nowait{"3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set"}else{"1205 HY000 Lock wait timeout exceeded"}.into());
             }
             require(
-                !ddl || hub.locks.is_empty(),
+                !ddl || (hub.locks.is_empty() && hub.ranges.is_empty()),
                 "1205 HY000 Lock wait timeout exceeded",
             )?;
             if allocating && active {
@@ -417,6 +447,7 @@ impl Database {
             if !active && draft.transaction.is_none() || boundary {
                 if s.dirty && !rollback {
                     let mut next = hub.committed.fork();
+                    next.schemas = draft.schemas.clone();
                     next.tables = draft.tables.clone();
                     next.views = draft.views.clone();
                     next.routines = draft.routines.clone();
@@ -428,6 +459,9 @@ impl Database {
                 s.owner = Rc::new(self.session_id);
                 s.dirty = false;
             } else {
+                if let Some((name, filter)) = range {
+                    hub.ranges.push((name, filter, owner.clone()));
+                }
                 for k in &draft.touched {
                     hub.locks.insert(k.clone(), owner.clone());
                 }

@@ -68,7 +68,17 @@ fn fold(s: &str, mode: &str, pad: bool) -> String {
     if !mode.ends_with("_ci") {
         return s.into();
     }
-    let lower = s.to_lowercase();
+    let lower = if mode == DEFAULT {
+        s.nfkd()
+            .map(|c| match c {
+                'ァ'..='ヶ' => char::from_u32(c as u32 - 0x60).unwrap(),
+                _ => c,
+            })
+            .collect::<String>()
+            .to_lowercase()
+    } else {
+        s.to_lowercase()
+    };
     if mode.contains("_as_") {
         lower.nfc().collect()
     } else {
@@ -87,7 +97,7 @@ fn fold(s: &str, mode: &str, pad: bool) -> String {
         base.replace('æ', "ae")
             .replace('ø', "o")
             .replace('ł', "l")
-            .replace('đ', "d")
+            .replace(['đ', 'ð'], "d")
     }
 }
 impl Cell {

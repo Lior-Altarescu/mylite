@@ -2,6 +2,33 @@
 
 The target is the three newest MySQL release lines in [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). MyLite runs the same embedded Rust engine for all three profiles. Full MySQL compatibility remains open.
 
+## Phases 43–48
+
+The rc.4 run used fresh standalone Linux servers with networking disabled. The [SQL runner](next-live.mjs) compares result rows, affected counts and selected errors by number and SQLSTATE. The [recorded results](live-results.txt) include previous suites. The older sections below describe their respective release candidates.
+
+| Phase | 9.7.4 | 26.7.0 | 26.10.0 |
+| --- | ---: | ---: | ---: |
+| 43 · CREATE, USE, DROP, joins, metadata and foreign keys across databases | 23/23 | 23/23 | 23/23 |
+| 44 · Transaction and locking reads | 7/7 | 7/7 | 7/7 |
+| 45 · Cursor loop, NOT FOUND, duplicate key handler, SIGNAL and RESIGNAL | 12/12 | 12/12 | 12/12 |
+| 46 · Unicode keys, TIME_TRUNCATE_FRACTIONAL and offset conversions | 15/15 | 15/15 | 15/15 |
+| 47 · SERIAL, charset syntax, defaults and ALTER | 7/7 | 7/7 | 7/7 |
+| 48 · Qualified projections, same-name joins and rejected parent drops | 9/9 | 9/9 | 9/9 |
+| **New SQL cases** | **73/73** | **73/73** | **73/73** |
+| [mysql2 checks](wire-live.mjs) including two range conflicts | 49/49 | 49/49 | 49/49 |
+| [Generated statements](release-live.mjs) across four seeds | 2,504/2,504 | 2,504/2,504 | 2,504/2,504 |
+| Selected upstream math statements | 33/33 | 33/33 | 33/33 |
+
+The generator now copies rows into a second table using INSERT SELECT, mutates both tables, then checks both after commit or rollback. The four seeds in phase 29 generated 629, 623, 627 and 625 statements respectively. The pinned upstream math input now covers single-line SELECT statements in the first 166 lines excluding FROM and RAND. See [reproduction instructions](#reproduce-the-release-checks). The [performance comparison](docs/benchmarks.md) records the cost of branching and writing. The release also passed 33 Rust tests, Node, Chromium and sql-ddl-kit checks.
+
+### Remaining gaps in rc.4
+
+- The default schema is reserved. Schema-specific permissions, temporary tables, stored objects and metadata are incomplete. Test migrations that depend on these features against MySQL.
+- Under repeatable read, an unlimited single-table FOR UPDATE protects matching writes using a predicate. InnoDB also depends on index order, gaps between entries and query plans. LIMIT scans only track selected rows and offsets. The wire check observes a pending insert for 150 ms before rollback. Long scheduling delays can affect that check.
+- Cursors materialize SELECT results at OPEN. FETCH targets integer variables. A handler body can assign a local variable or rethrow the error. Nested handlers, cursor queries with local bindings, multiple result sets and general error recovery remain incomplete.
+- Unicode folding approximates selected collations. Named time zones, complete SQL modes, numeric coercion and warning behavior remain open.
+- The [client suite](integration/orm.mjs) checks CRUD through four clients, Sequelize schema changes, TypeORM migration replay and reversal, Drizzle migration replay and Prisma-generated DDL through Prisma Client. Prisma migrate deploy, shadow databases, arbitrary migration histories and the full upstream test suite remain unverified.
+
 ## Phases 37–42
 
 [MyLite v0.1.0-rc.3](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3) runs the same Rust implementation in Node, the browser and the local socket server. Fresh standalone reference servers ran in disposable directories with networking disabled. See [live output](live-results.txt), the [comparison runner](changes-live.mjs) and [native regression tests](tests/session_program.rs).
@@ -26,7 +53,7 @@ All earlier comparison groups ran again, including the 92 SQL cases from rc.2, 1
 - A single-table locking read sorts by ordinary columns before applying LIMIT. The engine tracks matched row IDs. InnoDB can lock additional index ranges, gaps and rows visited by an execution plan. Repeatable reads take a snapshot at transaction start. A concurrent change may cause a stale-snapshot error.
 - Procedures accept integer parameters and locals. Output arguments must be session variables. Control flow is bounded to 100,000 execution steps. Cursors, condition handlers, nested declarations, general variable expressions, multiple result sets and full MySQL error recovery are incomplete. A failing CALL can undo earlier writes in the procedure.
 - Calendar arithmetic counts complete months, years and quarters. Named time zones, permissive invalid dates, fractional time conversions and many format directives remain incomplete.
-- The previous [write, metadata and protocol limitations](#remaining-differences) still apply. MyLite supports a single application schema and a subset of server behavior. A passing suite establishes agreement on the exercised cases only.
+- The previous [write, metadata and protocol limitations](#remaining-differences) still apply. In rc.3 MyLite supported a single application schema and a subset of server behavior. A passing suite establishes agreement on the exercised cases only.
 
 ## Phases 31–36
 
@@ -89,7 +116,7 @@ export MYLITE_ORM_DIR="$PWD/integration"
 bash standalone.sh /path/to/mysql-installations /path/to/sql-ddl-kit "$MYLITE_ORM_DIR/node_modules/mysql2/promise.js"
 ```
 
-Set SEED to a different unsigned 32-bit integer to rerun the generator. The client harness creates and drops a table named person in the disposable ddl_test database.
+Set SEED to a different unsigned 32-bit integer to rerun the generator. Use a disposable ddl_test database. The client harness creates and drops application tables and migration history tables.
 
 ## Phases 19–24
 

@@ -1,6 +1,6 @@
 {
   "name": "mylite",
-  "version": "0.1.0-rc.3",
+  "version": "0.1.0-rc.4",
   "private": true,
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",

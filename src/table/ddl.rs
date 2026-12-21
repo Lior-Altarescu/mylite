@@ -17,7 +17,7 @@ pub(super) fn precision(spec: ExactNumberInfo) -> Result<(u32, u32)> {
 
 struct Foreign {
     fields: Vec<usize>,
-    parent: String,
+    parent: ObjectName,
     targets: Vec<Ident>,
     delete: Option<Action>,
     update: Option<Action>,
@@ -112,7 +112,7 @@ impl Rules {
                     } => {
                         rules.foreign.push(Foreign {
                             fields: vec![i],
-                            parent: single(foreign_table)?.value.clone(),
+                            parent: foreign_table.clone(),
                             targets: referred_columns.clone(),
                             delete: *on_delete,
                             update: *on_update,
@@ -147,7 +147,7 @@ impl Rules {
                 } => {
                     rules.foreign.push(Foreign {
                         fields: t.fields(columns)?,
-                        parent: single(foreign_table)?.value.clone(),
+                        parent: foreign_table.clone(),
                         targets: referred_columns.clone(),
                         delete: *on_delete,
                         update: *on_update,
@@ -209,6 +209,21 @@ fn key(row: &Row, fields: &[usize]) -> Row {
 }
 
 impl Database {
+    pub(crate) fn check_drop_schema(&self, db: &str) -> Result<()> {
+        for (name, table) in self.tables.iter() {
+            let owner = schema::parts(name).0;
+            if owner == db {
+                continue;
+            }
+            for fk in &table.rules.foreign {
+                require(
+                    schema::parts(&schema::parent(owner, &fk.parent)?).0 != db,
+                    "3730 HY000 Cannot drop table referenced by a foreign key constraint",
+                )?;
+            }
+        }
+        Ok(())
+    }
     // Apply referential actions only to keys changed by this statement.
     pub(crate) fn references(&mut self, old: &Self, mutations: bool) -> Result<()> {
         let mut previous = old.tables.clone();
@@ -217,7 +232,8 @@ impl Database {
             let mut changed = false;
             for (name, t) in current.iter() {
                 for fk in &t.rules.foreign {
-                    let parent = self.table(&fk.parent)?;
+                    let parent_key = schema::parent(schema::parts(name).0, &fk.parent)?;
+                    let parent = self.table(&parent_key)?;
                     require(parent.engine() == t.engine(), "foreign key engine mismatch")?;
                     let fields = parent.fields(&fk.targets)?;
                     let idx = parent
@@ -255,15 +271,15 @@ impl Database {
                             continue;
                         }
                         let prior = previous
-                            .get(&fk.parent)
+                            .get(&parent_key)
                             .filter(|_| mutations)
-                            .ok_or("foreign key violation")?;
+                            .ok_or("1452 23000 foreign key violation")?;
                         let pid = prior
                             .rows
                             .iter()
                             .find(|(_, r)| key(r, &fields) == value)
                             .map(|(id, _)| *id)
-                            .ok_or("foreign key violation")?;
+                            .ok_or("1452 23000 foreign key violation")?;
                         let replacement = parent.rows.get(&pid);
                         let action = if replacement.is_some() {
                             fk.update

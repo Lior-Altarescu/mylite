@@ -150,6 +150,31 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
         )
         .sort();
     }
+    for (const [level, wait] of [
+      ["REPEATABLE READ", true],
+      ["READ COMMITTED", false],
+    ]) {
+      for (const [a, b] of [
+        [ref, remote],
+        [local, two],
+      ]) {
+        await a.query("SET SESSION TRANSACTION ISOLATION LEVEL " + level);
+        await a.query("BEGIN");
+        await a.query("SELECT id FROM t WHERE id>=10 FOR UPDATE");
+        const insert = b
+          .query("INSERT INTO t(id,name,n) VALUES(12,'gap',3)")
+          .then(() => true);
+        const done = await Promise.race([
+          insert,
+          new Promise((resolve) => setTimeout(() => resolve(false), 150)),
+        ]);
+        await a.query("ROLLBACK");
+        await insert;
+        assert.equal(done, !wait, level);
+        await b.query("DELETE FROM t WHERE id=12");
+      }
+      count++;
+    }
     const expected = await cycle(ref, remote);
     assert.deepEqual(expected, ["1213 40001", "ok"]);
     assert.deepEqual(await cycle(local, two), expected);

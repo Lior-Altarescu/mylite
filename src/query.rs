@@ -63,9 +63,12 @@ impl Output {
                         "1305 42000 FUNCTION ddl_test.version_with_update does not exist".into(),
                     )
                 }
+                "DATABASE" if db.catalog.is_none() && db.schema().is_empty() => {
+                    return Ok(Self::Constant(Null))
+                }
                 "DATABASE" => {
                     return Ok(Self::Constant(Text(
-                        db.catalog.clone().unwrap_or_else(|| "ddl_test".into()),
+                        db.catalog.clone().unwrap_or_else(|| db.schema().to_owned()),
                     )))
                 }
                 "CONNECTION_ID" => return Ok(Self::Constant(Num(db.session_id as i64))),
@@ -263,13 +266,19 @@ fn projection(
             SelectItem::Wildcard(opts) | SelectItem::QualifiedWildcard(_, opts) => {
                 require(opts.to_string().is_empty(), "unsupported wildcard")?;
                 let owner = if let SelectItem::QualifiedWildcard(n, _) = item {
-                    Some(&single(n)?.value)
+                    Some(n)
                 } else {
                     None
                 };
                 let before = out.len();
                 for (i, (t, n)) in scope.iter().enumerate() {
-                    if !hidden[i] && owner.is_none_or(|o| o == t) {
+                    if !hidden[i]
+                        && owner.is_none_or(|o| match o.0.as_slice() {
+                            [name] => schema::parts(t).1 == name.value,
+                            [db, name] => schema::parts(t) == (&db.value[..], &name.value[..]),
+                            _ => false,
+                        })
+                    {
                         out.push((n.clone(), Output::Field(i)))
                     }
                 }
@@ -438,11 +447,21 @@ impl Database {
             if let TableFactor::Table { name, .. } = &mut factor {
                 if name.0.len() == 2 {
                     system = name.0[0].value.eq_ignore_ascii_case("information_schema");
-                    require(system || name.0[0].value == "ddl_test", "unknown schema")?;
-                    name.0.remove(0);
+                    if system {
+                        name.0.remove(0);
+                    }
                 }
             }
-            let (name, alias) = relation(&factor)?;
+            let (name, alias) = if system {
+                relation(&factor)?
+            } else {
+                self.resolve_table(&factor)?
+            };
+            let alias = if system || matches!(factor, TableFactor::Table { alias: Some(_), .. }) {
+                alias
+            } else {
+                name.clone()
+            };
             if system {
                 unit = self.metadata(&name)?;
                 (&unit, unit.scope(&alias))
@@ -466,7 +485,12 @@ impl Database {
         let mut hidden: Vec<_> = (0..scope.len()).map(|i| t.hidden(i)).collect();
         let mut joins = vec![];
         for j in s.from.iter().flat_map(|from| &from.joins) {
-            let (n, a) = relation(&j.relation)?;
+            let (n, a) = self.resolve_table(&j.relation)?;
+            let a = if matches!(j.relation, TableFactor::Table { alias: Some(_), .. }) {
+                a
+            } else {
+                n.clone()
+            };
             require(
                 !scope.iter().any(|(owner, _)| owner == &a),
                 "duplicate alias",

@@ -167,6 +167,7 @@ fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
         let close = closing(tokens, open)?;
         cleaned.extend_from_slice(&tokens[..=open]);
         let mut start = open + 1;
+        let mut preserve = false;
         let mut i = start;
         while i <= close {
             if tokens[i] == Token::LParen {
@@ -176,7 +177,19 @@ fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
                 let mut part = vec![];
                 let mut element = Vec::new();
                 for (offset, token) in tokens[start..i].iter().enumerate() {
-                    if offset > 0 && word(token) == "CHARSET" {
+                    if offset == 1 && word(token) == "SERIAL" {
+                        element.extend(
+                            [
+                                "BIGINT",
+                                "UNSIGNED",
+                                "NOT",
+                                "NULL",
+                                "AUTO_INCREMENT",
+                                "UNIQUE",
+                            ]
+                            .map(Token::make_keyword),
+                        );
+                    } else if offset > 0 && word(token) == "CHARSET" {
                         element
                             .extend([Token::make_keyword("CHARACTER"), Token::make_keyword("SET")]);
                     } else {
@@ -184,6 +197,7 @@ fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
                     }
                 }
                 item(&element, &mut opts, &mut part)?;
+                preserve |= part != element;
                 if !part.is_empty() {
                     if cleaned.len() > open + 1 {
                         cleaned.push(Token::Comma);
@@ -195,11 +209,23 @@ fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
             i += 1;
         }
         cleaned.push(Token::RParen);
-        let mut preserve = cleaned != tokens[..=close];
         let mut tail = &tokens[close + 1..];
         while let Some(t) = tail.first() {
-            if word(t) == "CHARSET" && cleaned.last().is_none_or(|v| word(v) != "DEFAULT") {
-                cleaned.push(Token::make_keyword("DEFAULT"));
+            let charset = word(t) == "CHARACTER" && tail.get(1).is_some_and(|v| word(v) == "SET");
+            if charset || matches!(word(t).as_str(), "CHARSET" | "COLLATE") {
+                if word(t) != "COLLATE" && cleaned.last().is_none_or(|v| word(v) != "DEFAULT") {
+                    cleaned.push(Token::make_keyword("DEFAULT"));
+                }
+                cleaned.push(if charset {
+                    Token::make_keyword("CHARSET")
+                } else {
+                    t.clone()
+                });
+                tail = &tail[if charset { 2 } else { 1 }..];
+                if tail.first() != Some(&Token::Eq) {
+                    cleaned.push(Token::Eq)
+                }
+                continue;
             }
             if word(t) == "ROW_FORMAT" {
                 preserve = true;
@@ -240,6 +266,7 @@ fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
 pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
     let upper = sql.to_ascii_uppercase();
     if ![
+        "SERIAL",
         "WARNINGS",
         "ERRORS",
         "PREPARE",

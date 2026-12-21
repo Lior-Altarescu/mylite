@@ -21,6 +21,7 @@ impl Database {
                     "STRICT_TRANS_TABLES",
                     "STRICT_ALL_TABLES",
                     "NO_ENGINE_SUBSTITUTION",
+                    "TIME_TRUNCATE_FRACTIONAL",
                 ];
                 if requested == DEFAULT_MODE {
                     None

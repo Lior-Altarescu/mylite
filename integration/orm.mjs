@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import assert from "node:assert/strict";
@@ -12,6 +13,19 @@ const { drizzle } = load("drizzle-orm/mysql2");
 const { mysqlTable, int, varchar } = load("drizzle-orm/mysql-core");
 const { eq } = load("drizzle-orm");
 const { PrismaClient } = load("@prisma/client");
+const prismaDDL = execFileSync(
+  process.execPath,
+  [
+    resolve(process.argv[3], "node_modules/prisma/build/index.js"),
+    "migrate",
+    "diff",
+    "--from-empty",
+    "--to-schema-datamodel",
+    fileURLToPath(new URL("./schema.prisma", import.meta.url)),
+    "--script",
+  ],
+  { encoding: "utf8" },
+);
 async function run(socketPath) {
   const opts = { socketPath, user: "root", database: "ddl_test" };
   const c = await mysql.createConnection(opts);
@@ -203,6 +217,80 @@ async function run(socketPath) {
     process.exitCode = 1;
   } finally {
     await migrationDb.close();
+  }
+  class Ledger1730000000000 {
+    async up(runner) {
+      await runner.query("CREATE TABLE audit_log(id INT PRIMARY KEY)");
+      await runner.query("ALTER TABLE audit_log ADD note VARCHAR(50)");
+    }
+    async down(runner) {
+      await runner.query("DROP TABLE audit_log");
+    }
+  }
+  const source = new DataSource({
+    type: "mysql",
+    username: "root",
+    database: "ddl_test",
+    extra: { socketPath },
+    migrations: [Ledger1730000000000],
+    logging: !!process.env.TRACE_SQL,
+  });
+  try {
+    await source.initialize();
+    assert.equal((await source.runMigrations()).length, 1);
+    assert.equal((await source.runMigrations()).length, 0);
+    await source.query("INSERT INTO audit_log VALUES (1,'applied')");
+    assert.equal(
+      (await source.query("SELECT note FROM audit_log"))[0].note,
+      "applied",
+    );
+    await source.undoLastMigration();
+    assert.equal((await source.query("SELECT * FROM migrations")).length, 0);
+    out.push("typeorm migration");
+  } catch (e) {
+    console.error("typeorm migration", e.query, e.message);
+    process.exitCode = 1;
+  } finally {
+    if (source.isInitialized) await source.destroy();
+    await c.query("DROP TABLE IF EXISTS audit_log");
+    await c.query("DROP TABLE IF EXISTS migrations");
+  }
+  try {
+    const { migrate } = load("drizzle-orm/mysql2/migrator");
+    const db = drizzle(c, { logger: !!process.env.TRACE_SQL });
+    for (let i = 0; i < 2; i++)
+      await migrate(db, {
+        migrationsFolder: fileURLToPath(
+          new URL("./migrations", import.meta.url),
+        ),
+      });
+    await c.query("INSERT INTO inventory(id) VALUES (1)");
+    assert.equal((await c.query("SELECT qty FROM inventory"))[0][0].qty, 5);
+    assert.equal(
+      (await c.query("SELECT * FROM __drizzle_migrations"))[0].length,
+      1,
+    );
+    out.push("drizzle migration");
+  } catch (e) {
+    console.error("drizzle migration", e.message, e.cause?.message);
+    process.exitCode = 1;
+  } finally {
+    await c.query("DROP TABLE IF EXISTS inventory");
+    await c.query("DROP TABLE IF EXISTS __drizzle_migrations");
+  }
+  const prisma = new PrismaClient({
+    datasourceUrl: "mysql://root@localhost/ddl_test?socket=" + socketPath,
+  });
+  try {
+    await prisma.$executeRawUnsafe(prismaDDL);
+    assert.deepEqual(await prisma.person.create({ data }), data);
+    out.push("prisma diff");
+  } catch (e) {
+    console.error("prisma diff", e.message.slice(-300));
+    process.exitCode = 1;
+  } finally {
+    await prisma.$disconnect();
+    await c.query("DROP TABLE IF EXISTS person");
   }
   await c.end();
   return out;

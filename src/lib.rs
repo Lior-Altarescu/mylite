@@ -8,6 +8,7 @@ mod online;
 mod prepared;
 mod program;
 mod query;
+mod schema;
 mod session;
 mod sets;
 mod syntax;
@@ -61,6 +62,8 @@ pub struct Database {
     tables: Tree<String, Table>,
     transaction: Option<transaction::Transaction>,
     temporary: rpds::RedBlackTreeSet<String>,
+    selected: Option<String>,
+    schemas: rpds::RedBlackTreeSet<String>,
     catalog: Option<String>,
     session_id: u32,
     connection_collation: Option<&'static str>,
@@ -98,7 +101,7 @@ fn plain(q: &Query) -> Result<()> {
 }
 fn table_name(n: &ObjectName) -> Result<&Ident> {
     match n.0.as_slice() {
-        [schema, name] if schema.value == "ddl_test" => Ok(name),
+        [_, name] => Ok(name),
         _ => single(n),
     }
 }
@@ -182,7 +185,8 @@ impl Database {
         if matches!(&stmt,Statement::CreateTable(c) if !c.temporary)
             || matches!(
                 &stmt,
-                Statement::Truncate { .. }
+                Statement::CreateDatabase { .. }
+                    | Statement::Truncate { .. }
                     | Statement::CreateView { .. }
                     | Statement::CreateIndex(_)
                     | Statement::AlterTable { .. }
@@ -214,9 +218,13 @@ impl Database {
         Ok(result)
     }
     fn table(&self, n: &str) -> Result<&Table> {
-        self.tables
-            .get(n)
-            .ok_or_else(|| format!("1146 42S02 Table 'ddl_test.{n}' doesn't exist"))
+        self.tables.get(n).ok_or_else(|| {
+            format!(
+                "1146 42S02 Table '{}.{}' doesn't exist",
+                schema::parts(n).0,
+                schema::parts(n).1
+            )
+        })
     }
     fn edit(&mut self, n: String, f: impl FnOnce(&mut Table) -> Result<Value>) -> Result<Value> {
         let mut t = self.table(&n)?.clone();
@@ -232,7 +240,7 @@ impl Database {
         args: &mut Args,
     ) -> Result<Value> {
         require(t.joins.is_empty(), "multi-table write unsupported")?;
-        let (mut n, alias) = relation(&t.relation)?;
+        let (mut n, alias) = self.resolve_table(&t.relation)?;
         let mut filter = filter;
         if let Some(view) = self.views.get(&n) {
             let (base, condition) = writable_view(view)?;
@@ -298,10 +306,12 @@ impl Database {
                     ) && matches!(from.value.to_ascii_uppercase().as_str(), "FROM" | "IN"),
                     "unsupported SHOW",
                 )?;
-                Ok(self.table(&name.value)?.show_indexes(&name.value, arrays))
+                Ok(self
+                    .table(&self.table_key(&ObjectName(vec![name.clone()]))?)?
+                    .show_indexes(&name.value, arrays))
             }
             Statement::ExplainTable { table_name, .. } => Ok(self
-                .table(&single(&table_name)?.value)?
+                .table(&self.table_key(&table_name)?)?
                 .describe(arrays, false)),
             Statement::ShowColumns {
                 full,
@@ -312,7 +322,7 @@ impl Database {
                     .show_in
                     .and_then(|i| i.parent_name)
                     .ok_or("expected table")?;
-                Ok(self.table(&single(&name)?.value)?.describe(arrays, full))
+                Ok(self.table(&self.table_key(&name)?)?.describe(arrays, full))
             }
             Statement::ShowVariables {
                 filter: Some(ShowStatementFilter::Like(key)),
@@ -363,24 +373,44 @@ impl Database {
                 Ok(json!({"affectedRows":0}))
             }
             Statement::Use(Use::Object(n)) => {
-                let name = &single(&n)?.value;
-                self.catalog = match name.as_str() {
-                    "ddl_test" => None,
-                    "information_schema" => Some(name.clone()),
-                    _ => return Err("unknown database".into()),
-                };
+                self.use_schema(&single(&n)?.value)?;
                 Ok(json!({"affectedRows":0}))
+            }
+            Statement::CreateDatabase {
+                db_name,
+                if_not_exists,
+                ..
+            } => self.create_schema(&db_name, if_not_exists),
+            Statement::Drop {
+                object_type: ObjectType::Database,
+                names,
+                if_exists,
+                ..
+            } => {
+                require(names.len() == 1, "expected one schema")?;
+                self.drop_schema(&names[0], if_exists)
+            }
+            Statement::ShowDatabases { show_options, .. }
+                if show_options.to_string().trim().is_empty() =>
+            {
+                let rows: Vec<_> = std::iter::once(schema::DEFAULT)
+                    .chain(self.schemas.iter().map(String::as_str))
+                    .map(|n| {
+                        if arrays {
+                            json!([n])
+                        } else {
+                            json!({"Database":n})
+                        }
+                    })
+                    .collect();
+                Ok(json!({"rows":rows,"columns":["Database"]}))
             }
             Statement::ShowCreate {
                 obj_type: ShowCreateObject::Table,
                 obj_name,
             } => {
-                let n = match obj_name.0.as_slice() {
-                    [n] => &n.value,
-                    [s, n] if s.value == "ddl_test" => &n.value,
-                    _ => return Err("unknown schema".into()),
-                };
-                let ddl = self.table(n)?.definition_sql();
+                let n = &table_name(&obj_name)?.value;
+                let ddl = self.table(&self.table_key(&obj_name)?)?.definition_sql();
                 let row = if arrays {
                     json!([n, ddl])
                 } else {
@@ -402,17 +432,23 @@ impl Database {
                 )?;
                 let rows: Vec<_> = self
                     .permanent()
-                    .map(|(name, _)| (name, "BASE TABLE"))
-                    .chain(self.views.iter().map(|(name, _)| (name, "VIEW")))
+                    .filter(|(key, _)| schema::parts(key).0 == self.schema())
+                    .map(|(key, _)| (schema::parts(key).1, "BASE TABLE"))
+                    .chain(
+                        self.views
+                            .iter()
+                            .filter(|_| self.schema() == schema::DEFAULT)
+                            .map(|(name, _)| (name.as_str(), "VIEW")),
+                    )
                     .collect::<std::collections::BTreeMap<_, _>>()
                     .into_iter()
                     .map(|(name, kind)| match (arrays, full) {
                         (true, true) => json!([name, kind]),
                         (true, false) => json!([name]),
                         (false, true) => {
-                            json!({"Tables_in_ddl_test":name,"Table_type":kind})
+                            json!({(format!("Tables_in_{}",self.schema())):name,"Table_type":kind})
                         }
-                        (false, false) => json!({"Tables_in_ddl_test":name}),
+                        (false, false) => json!({(format!("Tables_in_{}",self.schema())):name}),
                     })
                     .collect();
                 Ok(json!({"rows":rows}))
@@ -460,18 +496,18 @@ impl Database {
             } => {
                 require(table_names.len() == 1, "expected single truncate target")?;
                 let name = &table_names[0].name;
-                let n = single(name)?.value.clone();
+                let n = self.table_key(name)?;
                 let copy = self.table(&n)?.empty_copy(name.clone(), false, false)?;
                 self.tables.insert_mut(n, copy);
                 Ok(json!({"affectedRows":0}))
             }
             Statement::CreateTable(c) => {
                 require(
-                    !self.views.contains_key(&single(&c.name)?.value),
+                    !self.views.contains_key(&self.table_key(&c.name)?),
                     "1050 42S01 view exists",
                 )?;
 
-                let n = single(&c.name)?.value.clone();
+                let n = self.table_key(&c.name)?;
                 if self.tables.contains_key(&n) {
                     require(c.if_not_exists, "table exists")?;
                 } else {
@@ -483,7 +519,7 @@ impl Database {
                         self.temporary.insert_mut(n.clone());
                     }
                     let t = if let Some(source) = &c.like {
-                        self.table(&single(source)?.value)?.empty_copy(
+                        self.table(&self.table_key(source)?)?.empty_copy(
                             c.name.clone(),
                             true,
                             c.temporary,
@@ -498,9 +534,9 @@ impl Database {
             Statement::AlterTable {
                 name, operations, ..
             } => {
-                let n = single(&name)?.value.clone();
+                let n = self.table_key(&name)?;
                 if let [AlterTableOperation::RenameTable { table_name }] = operations.as_slice() {
-                    let target = single(table_name)?.value.clone();
+                    let target = self.table_key(table_name)?;
                     require(
                         !self.tables.contains_key(&target) && !self.views.contains_key(&target),
                         "1050 42S01 table exists",
@@ -533,7 +569,7 @@ impl Database {
                 ..
             } => {
                 for obj in names {
-                    let n = &single(&obj)?.value;
+                    let n = &self.table_key(&obj)?;
                     if !self.tables.contains_key(n) || temporary && !self.temporary.contains(n) {
                         require(if_exists, "unknown table")?;
                         continue;
@@ -564,7 +600,7 @@ impl Database {
                 let name = single(i.name.as_ref().ok_or("index needs a name")?)?
                     .value
                     .clone();
-                self.edit(table_name(&i.table_name)?.value.clone(), |t| {
+                self.edit(self.table_key(&i.table_name)?, |t| {
                     let s = t.scope("");
                     let fields = i
                         .columns
@@ -580,11 +616,11 @@ impl Database {
                 })
             }
             Statement::Insert(mut i) => {
-                if let Some(view) = self.views.get(&table_name(&i.table_name)?.value) {
+                if let Some(view) = self.views.get(&self.table_key(&i.table_name)?) {
                     i.table_name = ObjectName(vec![Ident::new(writable_view(view)?.0)]);
                 }
                 if i.replace_into || i.on.is_some() {
-                    let target = &table_name(&i.table_name)?.value;
+                    let target = &self.table_key(&i.table_name)?;
                     require(
                         !self.triggers.iter().any(|(_, t)| &t.table == target),
                         "conflict writes on tables with triggers are unsupported",
@@ -598,7 +634,7 @@ impl Database {
                     _ => None,
                 };
                 self.write_rows(
-                    table_name(&i.table_name)?.value.clone(),
+                    self.table_key(&i.table_name)?,
                     "INSERT",
                     |t, ids, before, d| t.insert(i, source, args, ids, before, d),
                 )
@@ -670,6 +706,8 @@ impl Database {
             views: self.views.clone(),
             tables: self.tables.clone(),
             temporary: self.temporary.clone(),
+            selected: self.selected.clone(),
+            schemas: self.schemas.clone(),
             catalog: self.catalog.clone(),
             connection_collation: self.connection_collation,
             manual_commit: self.manual_commit,
@@ -701,6 +739,7 @@ impl Database {
             self.tables.remove_mut(name);
         }
         self.temporary = Default::default();
+        self.selected = None;
         self.catalog = None;
     }
     #[cfg(target_arch = "wasm32")]

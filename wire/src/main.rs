@@ -126,13 +126,10 @@ impl Client {
         encode(result, cmd == 23, self.status(), self.db.warning_count())
     }
     fn use_schema(&mut self, n: &str) -> Result<()> {
-        match n {
-            "ddl_test" | "information_schema" => {
-                self.db.execute(&format!("USE {n}"), &[])?;
-                Ok(())
-            }
-            "" => Ok(()),
-            _ => Err("1049 42000 Unknown database".into()),
+        if n.is_empty() {
+            Ok(())
+        } else {
+            self.db.use_schema(n)
         }
     }
 }

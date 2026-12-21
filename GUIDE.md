@@ -177,6 +177,24 @@ Use query(sql, params, { rowMode: 'array' }) to retain duplicate labels. exec(sq
 
 See [sql-ddl-kit integration and reproduction notes](KIT.md) for the native client and the optional mysql-wasm catalog adapter.
 
+### Cross-database queries
+
+A new instance starts in the reserved `ddl_test` database. Use qualified names to access another database without changing the current one. Run this example in a fresh instance with `db.exec()`.
+
+```sql
+CREATE DATABASE shop;
+CREATE DATABASE warehouse;
+USE shop;
+CREATE TABLE orders(id INT PRIMARY KEY, sku INT);
+CREATE TABLE warehouse.stock(sku INT PRIMARY KEY, qty INT);
+INSERT INTO orders VALUES(1, 42);
+INSERT INTO warehouse.stock VALUES(42, 7);
+SELECT o.id, s.qty FROM orders o
+JOIN warehouse.stock s ON o.sku = s.sku;
+```
+
+The result is one order with seven units available. Dropping the selected database clears the selection. Use `USE ddl_test` to return to the default. Keep routines, views and triggers in a single database because their names and references lack full schema isolation.
+
 ## Shared sessions and stored objects
 
 A session shares committed data with its parent. A fork has independent data. Both run in Rust, including in a browser.

@@ -15,14 +15,15 @@ assert.equal(
 const math = source
   .toString()
   .split("\n")
-  .slice(0, 41)
-  .filter((line) => /^select /i.test(line) && !line.includes("rand("));
+  .slice(0, 166)
+  .filter((line) => /^select /i.test(line) && !/\b(from|rand)\b/i.test(line));
 function* randomWrites(seed) {
   function next(n) {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
     return (seed >>> 8) % n;
   }
   yield "CREATE TABLE fuzz(id INT PRIMARY KEY,n INT,v VARCHAR(8))";
+  yield "CREATE TABLE mirror(id INT PRIMARY KEY,n INT)";
   for (let round = 0; round < 32; round++) {
     yield "START TRANSACTION";
     for (let step = 0; step < 12; step++) {
@@ -37,10 +38,14 @@ function* randomWrites(seed) {
         `SELECT id,n,v FROM fuzz WHERE n IS NULL OR n>${value} ORDER BY id`,
         `UPDATE fuzz SET n=n+1 WHERE id<=${id}`,
       ][next(5)];
+      if (step === 6)
+        yield `INSERT INTO mirror SELECT id,n FROM fuzz WHERE id=${id}`;
+      if (step === 8) yield `DELETE FROM mirror WHERE id<${id}`;
       if (step === 9 && next(2)) yield "ROLLBACK TO SAVEPOINT branch";
     }
     yield next(4) ? "COMMIT" : "ROLLBACK";
     yield "SELECT * FROM fuzz ORDER BY id";
+    yield "SELECT * FROM mirror ORDER BY id";
   }
 }
 for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
@@ -114,14 +119,14 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
           b = [e.errno ?? e.message, e.sqlState];
         }
         try {
-          if (phase === "math") {
+          if (phase === "math" && Array.isArray(a[0])) {
             assert.equal(b[0].length, a[0].length);
             for (const [j, x] of a[0].entries()) {
               const y = b[0][j];
               if (
                 x === null ||
                 y === null ||
-                (sql.includes("format(") && typeof x === "string")
+                (sql.toLowerCase().includes("format(") && typeof x === "string")
               )
                 assert.equal(y, x);
               else assert(Math.abs(+x - +y) < 1e-10);

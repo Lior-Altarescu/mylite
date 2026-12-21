@@ -450,10 +450,10 @@ impl Table {
         }
         Ok(result)
     }
-    pub(super) fn partition_rows(&self, name: &str, rows: &mut Vec<Row>) {
+    pub(super) fn partition_rows(&self, schema: &str, name: &str, rows: &mut Vec<Row>) {
         let Some(s) = &self.scheme else {
             rows.push(vec![
-                Text("ddl_test".into()),
+                Text(schema.into()),
                 Text(name.into()),
                 Null,
                 Null,
@@ -473,7 +473,7 @@ impl Table {
                     (Null, Null, Null)
                 };
                 rows.push(vec![
-                    Text("ddl_test".into()),
+                    Text(schema.into()),
                     Text(name.into()),
                     Text(p.name.clone()),
                     sub,

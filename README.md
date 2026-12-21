@@ -1,8 +1,8 @@
 ![MyLite — a five-pen fixture branches into independent tests with three and five pens](docs/assets/overview.svg)
 
-[![Release candidate](https://img.shields.io/badge/release-0.1.0--rc.3-2563eb)](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3)
+[![Release candidate](https://img.shields.io/badge/release-0.1.0--rc.4-2563eb)](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.4)
 [![Rust](https://img.shields.io/badge/engine-Rust-b45309)](Cargo.toml)
-[![MySQL comparisons](https://img.shields.io/badge/MySQL-9.7%20%7C%2026.7%20%7C%2026.10-087e77)](COMPATIBILITY.md#phases-3742)
+[![MySQL comparisons](https://img.shields.io/badge/MySQL-9.7%20%7C%2026.7%20%7C%2026.10-087e77)](COMPATIBILITY.md#phases-4348)
 [![License](https://img.shields.io/badge/license-MIT-854dcb)](LICENSE)
 
 # MyLite
@@ -15,15 +15,17 @@ MyLite is a Rust database for automated tests. The same engine runs inside Node.
 
 > **Release candidate.** MyLite implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
 
+**New in rc.4** · Join tables across databases, test range conflicts between sessions, and run integer procedures with cursors and error handlers. [See the six compatibility checks and limitations](COMPATIBILITY.md#phases-4348).
+
 ## Quick start
 
-Download the JavaScript package and checksums from [GitHub Releases](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3), or run these commands on Linux.
+Download the JavaScript package and checksums from [GitHub Releases](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.4), or run these commands on Linux.
 
 ```sh
-release=https://github.com/Lior-Altarescu/mylite/releases/download/v0.1.0-rc.3
-curl -fsSLO "$release/mylite-0.1.0-rc.3.tgz"
+release=https://github.com/Lior-Altarescu/mylite/releases/download/v0.1.0-rc.4
+curl -fsSLO "$release/mylite-0.1.0-rc.4.tgz"
 curl -fsSLO "$release/SHA256SUMS"
-sha256sum -c SHA256SUMS --ignore-missing && npm install ./mylite-0.1.0-rc.3.tgz
+sha256sum -c SHA256SUMS --ignore-missing && npm install ./mylite-0.1.0-rc.4.tgz
 ```
 
 Save the following as `stock.test.mjs` and run `node --test stock.test.mjs`.
@@ -52,6 +54,16 @@ test('selling two pens changes only the first fork', t => {
   assert.deepEqual([quantity(a), quantity(b), quantity(seed)], [3, 5, 5]);
 });
 ```
+
+## When should I use a fork?
+
+| Test goal | API | What happens to a committed sale? |
+| --- | --- | --- |
+| Reuse a fixture across independent tests | `seed.fork()` | The sale stays in that copy. The next fork still starts with five pens. |
+| Test two clients using the same inventory | `writer.session()` | The second client can read the sale after commit in a fresh transaction. |
+| Undo a step within one transaction | `SAVEPOINT` and `ROLLBACK TO` | Only changes retained at commit reach other clients. |
+
+A fork shares unchanged data with the seed. You can create a fork for each test, then open two sessions inside that fork to test concurrency without changing the next test’s starting inventory.
 
 ## What can another session see?
 
@@ -104,11 +116,11 @@ How much does it cost to branch a populated database and write one row?
 
 | Rows in the original table | Create a fork | First insert into a fork |
 | ---: | ---: | ---: |
-| 0 | 1.276 µs | 50.163 µs |
-| 1,000 | 0.837 µs | 46.761 µs |
-| 100,000 | 0.835 µs | 46.521 µs |
+| 0 | 0.950 µs | 36.803 µs |
+| 1,000 | 0.621 µs | 34.589 µs |
+| 100,000 | 0.532 µs | 30.353 µs |
 
-Run `node bench.mjs` from the checkout. The [benchmark](bench.mjs) measures 11 batches of 500 operations per table size, including the JavaScript binding. It excludes initialization, seeding and cleanup. The table shows the median of three run medians for rc.3 on Node.js 26.3.1, Linux x86-64. Smaller tables run first, so warmup affects the comparison.
+Run `node bench.mjs` from the checkout. The [benchmark](bench.mjs) measures 11 batches of 500 operations per table size, including the JavaScript binding. It excludes initialization, seeding and cleanup. The table shows the median of three run medians for rc.4 on Node.js 26.3.1, Linux x86-64. Smaller tables run first, so warmup affects the comparison.
 
 The [raw timings](docs/benchmarks.md) include the previous release on the same host. Host load varied. These measurements describe fixture isolation and the first write only.
 
@@ -116,16 +128,16 @@ The [raw timings](docs/benchmarks.md) include the previous release on the same h
 
 The [differential suite](standalone.sh) runs statements against MyLite and fresh standalone MySQL installations over private Unix sockets. It checks rows, affected counts, selected error numbers and SQLSTATE values. The same cases run on each server.
 
-| Checks in rc.3 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
+| Checks in rc.4 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
 | --- | ---: | ---: | ---: |
-| New SQL cases across phases 37–42 | 85/85 | 85/85 | 85/85 |
-| mysql2 protocol and session checks | 47/47 | 47/47 | 47/47 |
-| Generated statements across four seeds | 2,116/2,116 | 2,116/2,116 | 2,116/2,116 |
+| New SQL cases across phases 43–48 | 73/73 | 73/73 | 73/73 |
+| mysql2 protocol and session checks | 49/49 | 49/49 | 49/49 |
+| Generated statements across four seeds | 2,504/2,504 | 2,504/2,504 | 2,504/2,504 |
 | Scalar values | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 |
 
-The [client suite](integration/orm.mjs) exercises CRUD with Drizzle, TypeORM, Sequelize and Prisma, transaction rollback with Prisma and Sequelize, and a Sequelize migration on a populated table.
+The [client suite](integration/orm.mjs) exercises CRUD with Drizzle, TypeORM, Sequelize and Prisma, transaction rollback with Prisma and Sequelize, a Sequelize migration on a populated table, TypeORM migration and reversal, Drizzle migration replay, and execution of DDL generated by Prisma migrate diff.
 
-The suite covers a finite set of behaviors. Multi-schema catalogs, gap locks, advanced stored programs, collations, named time zones and migration tools still have gaps. See [coverage and limitations](COMPATIBILITY.md#phases-3742), [supported SQL](GUIDE.md#supported-sql) and [live output](live-results.txt).
+The suite covers a finite set of behaviors. Multi-schema catalogs, gap locks, advanced stored programs, collations, named time zones and migration tools still have gaps. See [coverage and limitations](COMPATIBILITY.md#phases-4348), [supported SQL](GUIDE.md#supported-sql) and [live output](live-results.txt).
 
 ## Development
 
@@ -144,6 +156,6 @@ node bench.mjs
 
 Use trusted SQL and synthetic data. The optional socket accepts passwordless connections and relies on private directory permissions. Keep it accessible only to the test user. The embedded API starts no listener.
 
-The [release](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3) includes a JavaScript package, a complete archive and SHA256SUMS. Download the checksums alongside either archive and run `sha256sum -c SHA256SUMS --ignore-missing`. Release checks cover credentials, personal email addresses, certificates and local paths in source files and compiled assets.
+The [release](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.4) includes a JavaScript package, a complete archive and SHA256SUMS. Download the checksums alongside either archive and run `sha256sum -c SHA256SUMS --ignore-missing`. Release checks cover credentials, personal email addresses, certificates and local paths in source files and compiled assets.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.txt) · [sql-ddl-kit license](SQL-DDL-KIT-LICENSE.txt) · [Build and verify](GUIDE.md#verification-and-builds)

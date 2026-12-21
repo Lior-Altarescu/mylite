@@ -118,6 +118,7 @@ impl Database {
         let columns: &[&str] = match kind.to_ascii_uppercase().as_str() {
             "SCHEMATA" => {
                 rows.push(vec![Text("ddl_test".into())]);
+                rows.extend(self.schemas.iter().map(|n| vec![Text(n.clone())]));
                 &["SCHEMA_NAME"]
             }
             "TRIGGERS" => {
@@ -182,14 +183,16 @@ impl Database {
                         Null,
                     ]);
                 }
-                for (name, t) in self.permanent() {
+                for (key_name, t) in self.permanent() {
+                    let (db_name, local) = schema::parts(key_name);
+                    let name = &local.to_string();
                     let engine = match t.engine().as_str() {
                         "MYISAM" => "MyISAM",
                         "MEMORY" => "MEMORY",
                         _ => "InnoDB",
                     };
                     rows.push(vec![
-                        Text("ddl_test".into()),
+                        Text(db_name.into()),
                         Text(name.clone()),
                         Text("BASE TABLE".into()),
                         Text(engine.into()),
@@ -205,8 +208,10 @@ impl Database {
                 ]
             }
             "PARTITIONS" => {
-                for (name, t) in self.permanent() {
-                    t.partition_rows(name, &mut rows);
+                for (key_name, t) in self.permanent() {
+                    let (db_name, local) = schema::parts(key_name);
+                    let name = &local.to_string();
+                    t.partition_rows(db_name, name, &mut rows);
                 }
                 &[
                     "TABLE_SCHEMA",
@@ -221,7 +226,9 @@ impl Database {
                 ]
             }
             "COLUMNS" => {
-                for (name, t) in self.permanent() {
+                for (key_name, t) in self.permanent() {
+                    let (db_name, local) = schema::parts(key_name);
+                    let name = &local.to_string();
                     for (i, c) in t.columns.iter().enumerate() {
                         let ty = c.kind.to_string();
                         let simple = ty.split(['(', ' ']).next().unwrap().to_ascii_lowercase();
@@ -251,7 +258,7 @@ impl Database {
                         };
                         let nullable = if c.required { "NO" } else { "YES" };
                         rows.push(vec![
-                            Text("ddl_test".into()),
+                            Text(db_name.into()),
                             Text(name.clone()),
                             Text(c.name.clone()),
                             Num((i + 1) as i64),
@@ -295,15 +302,17 @@ impl Database {
                 ]
             }
             "KEY_COLUMN_USAGE" => {
-                for (name, t) in self.permanent() {
+                for (key_name, t) in self.permanent() {
+                    let (db_name, local) = schema::parts(key_name);
+                    let name = &local.to_string();
                     for (key, idx) in &t.indexes {
                         if !idx.unique {
                             continue;
                         }
                         for (j, i) in idx.fields.iter().enumerate() {
                             rows.push(vec![
-                                Text("ddl_test".into()),
-                                Text("ddl_test".into()),
+                                Text(db_name.into()),
+                                Text(db_name.into()),
                                 Text(name.clone()),
                                 Text(if key == "primary" {
                                     "PRIMARY".into()
@@ -340,14 +349,18 @@ impl Database {
                             for (j, (c, target)) in columns.iter().zip(referred_columns).enumerate()
                             {
                                 rows.push(vec![
-                                    Text("ddl_test".into()),
-                                    Text("ddl_test".into()),
+                                    Text(db_name.into()),
+                                    Text(db_name.into()),
                                     Text(name.clone()),
                                     Text(label.clone()),
                                     Text(c.value.clone()),
                                     Num((j + 1) as i64),
-                                    Text("ddl_test".into()),
-                                    Text(single(foreign_table)?.value.clone()),
+                                    Text(if foreign_table.0.len() == 2 {
+                                        foreign_table.0[0].value.clone()
+                                    } else {
+                                        db_name.into()
+                                    }),
+                                    Text(table_name(foreign_table)?.value.clone()),
                                     Text(target.value.clone()),
                                 ]);
                             }
@@ -367,11 +380,13 @@ impl Database {
                 ]
             }
             "TABLE_CONSTRAINTS" => {
-                for (name, t) in self.permanent() {
+                for (key_name, t) in self.permanent() {
+                    let (db_name, local) = schema::parts(key_name);
+                    let name = &local.to_string();
                     let mut emit = |key: String, kind: &str| {
                         rows.push(vec![
-                            Text("ddl_test".into()),
-                            Text("ddl_test".into()),
+                            Text(db_name.into()),
+                            Text(db_name.into()),
                             Text(name.clone()),
                             Text(key),
                             Text(kind.into()),
@@ -444,12 +459,14 @@ impl Database {
                 ]
             }
             "STATISTICS" => {
-                for (name, t) in self.permanent() {
+                for (key_name, t) in self.permanent() {
+                    let (db_name, local) = schema::parts(key_name);
+                    let name = &local.to_string();
                     for (index, idx) in &t.indexes {
                         for (i, field) in idx.fields.iter().enumerate() {
                             let label = if index == "primary" { "PRIMARY" } else { index };
                             rows.push(vec![
-                                Text("ddl_test".into()),
+                                Text(db_name.into()),
                                 Text(name.clone()),
                                 Text(label.into()),
                                 Num((!idx.unique) as i64),

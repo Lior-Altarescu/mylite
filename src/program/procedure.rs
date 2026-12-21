@@ -4,6 +4,11 @@ use super::*;
 #[derive(Clone)]
 pub(super) enum Step {
     Assign(usize, Term),
+    Handler(String, bool, Option<(usize, Term)>),
+    Signal(String),
+    Open(String, Box<Query>),
+    Fetch(String, Vec<usize>),
+    Close(String),
     Unless(Term, usize),
     Jump(usize),
     Sql(Box<Statement>, Vec<usize>, Vec<usize>),
@@ -47,6 +52,7 @@ fn expression(tokens: &[Token], names: &[String]) -> Result<Term> {
 pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) -> Result<Program> {
     let mut steps = vec![];
     let mut declaring = true;
+    let mut cursors = std::collections::BTreeMap::new();
     let mut blocks = Vec::new();
     let mut body = body;
     if let [start, inner @ .., end] = body {
@@ -133,6 +139,47 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
         }
         if let [cmd, name, ty, rest @ ..] = part {
             if word(cmd) == "DECLARE" {
+                if declaring && word(ty) == "CURSOR" {
+                    let [f, query @ ..] = rest else {
+                        return Err(UNBALANCED.into());
+                    };
+                    require(word(f) == "FOR", UNBALANCED)?;
+                    let mut parser = Parser::new(&MySqlDialect {}).with_tokens(query.to_vec());
+                    let q = parser.parse_query().map_err(|e| e.to_string())?;
+                    require(parser.peek_token().token == Token::EOF, UNBALANCED)?;
+                    require(
+                        cursors.insert(ident(name)?, q).is_none(),
+                        "1333 42000 Duplicate cursor",
+                    )?;
+                    continue;
+                }
+                if declaring && word(ty) == "HANDLER" {
+                    let [f, c, action @ ..] = rest else {
+                        return Err(UNBALANCED.into());
+                    };
+                    require(
+                        word(f) == "FOR" && matches!(word(name).as_str(), "EXIT" | "CONTINUE"),
+                        UNBALANCED,
+                    )?;
+                    let (cond, action) = match (word(c).as_str(), action) {
+                        ("NOT", [found, a @ ..]) if word(found) == "FOUND" => ("02".into(), a),
+                        ("SQLEXCEPTION", a) => ("exception".into(), a),
+                        ("SQLSTATE", [Token::SingleQuotedString(state), a @ ..]) => {
+                            (state.clone(), a)
+                        }
+                        _ if matches!(c, Token::Number(..)) => (c.to_string(), action),
+                        _ => return Err(UNBALANCED.into()),
+                    };
+                    let assign = match action {
+                        [set, t, Token::Eq, e @ ..] if word(set) == "SET" => {
+                            Some((slot(&names, t)?, expression(e, &names)?))
+                        }
+                        [r] if word(r) == "RESIGNAL" => None,
+                        _ => return Err(UNBALANCED.into()),
+                    };
+                    steps.push(Step::Handler(cond, word(name) == "EXIT", assign));
+                    continue;
+                }
                 require(
                     declaring && matches!(word(ty).as_str(), "INT" | "INTEGER" | "BIGINT"),
                     "1064 42000 Expected integer declaration",
@@ -150,6 +197,51 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
             }
         }
         declaring = false;
+        match part {
+            [cmd, state, Token::SingleQuotedString(code), rest @ ..]
+                if word(cmd) == "SIGNAL" && word(state) == "SQLSTATE" =>
+            {
+                require(
+                    code.len() == 5
+                        && code.bytes().all(|c| c.is_ascii_alphanumeric())
+                        && !code.starts_with("00"),
+                    "1407 42000 Bad SQLSTATE",
+                )?;
+                let msg = match rest {
+                    [] => "Unhandled user-defined exception",
+                    [set, m, Token::Eq, Token::SingleQuotedString(text)]
+                        if word(set) == "SET" && word(m) == "MESSAGE_TEXT" =>
+                    {
+                        text
+                    }
+                    _ => return Err(UNBALANCED.into()),
+                };
+                require(!code.starts_with("01"), "unsupported warning signal")?;
+                let errno = if code.starts_with("02") { 1643 } else { 1644 };
+                steps.push(Step::Signal(format!("{errno} {code} {msg}")));
+                continue;
+            }
+            [cmd, n, rest @ ..] if matches!(word(cmd).as_str(), "OPEN" | "FETCH" | "CLOSE") => {
+                let name = ident(n)?;
+                let q = cursors.get(&name).ok_or("1324 42000 Undefined cursor")?;
+                steps.push(match (word(cmd).as_str(), rest) {
+                    ("OPEN", []) => Step::Open(name, q.clone()),
+                    ("CLOSE", []) => Step::Close(name),
+                    ("FETCH", [into, list @ ..]) if word(into) == "INTO" => Step::Fetch(
+                        name,
+                        list.split(|t| *t == Token::Comma)
+                            .map(|part| {
+                                require(part.len() == 1, UNBALANCED)?;
+                                slot(&names, &part[0])
+                            })
+                            .collect::<Result<_>>()?,
+                    ),
+                    _ => return Err(UNBALANCED.into()),
+                });
+                continue;
+            }
+            _ => {}
+        }
         if let [cmd, name, Token::Eq, expr @ ..] = part {
             if word(cmd) == "SET" {
                 steps.push(Step::Assign(slot(&names, name)?, expression(expr, &names)?));
@@ -227,54 +319,115 @@ impl Program {
         let mut result = json!({"affectedRows":0});
         let mut pc = 0;
         let mut remaining = 100_000;
+        let mut cursors = std::collections::BTreeMap::new();
+        let mut handlers = vec![];
         while let Some(step) = self.steps.get(pc) {
             require(remaining > 0, "1317 70100 Procedure step limit exceeded")?;
             remaining -= 1;
             pc += 1;
-            match step {
-                Step::Jump(to) => pc = *to,
-                Step::Unless(condition, to) => {
-                    if !condition.matches(frame)? {
-                        pc = *to
+            let outcome = (|| -> Result<()> {
+                match step {
+                    Step::Handler(cond, exit, action) => handlers.push((cond, *exit, action)),
+                    Step::Signal(e) => return Err(e.clone()),
+                    Step::Open(name, q) => {
+                        require(
+                            !cursors.contains_key(name),
+                            "1325 24000 Cursor is already open",
+                        )?;
+                        let (_, rows) = db.select_rows(q, &mut [].iter(), true)?;
+                        cursors.insert(name.clone(), rows.into_iter());
                     }
-                }
-                Step::Assign(i, e) => {
-                    frame[*i] = integer(e.eval(frame)?)?;
-                }
-                Step::Sql(stmt, bindings, targets) => {
-                    let params: Vec<_> = bindings
-                        .iter()
-                        .map(|&i| internal_value(&frame[i]))
-                        .collect();
-                    if targets.is_empty() {
-                        result =
-                            db.statement((*stmt.clone(), Default::default()), &params, arrays)?;
-                    } else {
-                        let Statement::Query(q) = stmt.as_ref() else {
-                            return Err("expected SELECT".into());
-                        };
-                        let (fields, mut rows) = db.select_rows(q, &mut params.iter(), true)?;
+                    Step::Fetch(name, targets) => {
+                        let rows = cursors
+                            .get_mut(name)
+                            .ok_or("1326 24000 Cursor is not open")?;
+                        let row = rows.next().ok_or("1329 02000 No data")?;
                         require(
-                            fields.len() == targets.len(),
-                            "1222 21000 Different number of columns",
+                            row.len() == targets.len(),
+                            "1328 HY000 Incorrect number of FETCH variables",
                         )?;
-                        require(
-                            rows.len() <= 1,
-                            "1172 42000 Result consisted of more than one row",
-                        )?;
-                        if let Some(row) = rows.pop() {
-                            for (&i, v) in targets.iter().zip(row) {
-                                frame[i] = integer(v)?;
-                            }
-                            result = json!({"affectedRows":1});
-                        } else {
-                            db.warnings.push((
-                                1329,
-                                "No data - zero rows fetched, selected, or processed".into(),
-                            ));
-                            result = json!({"affectedRows":0});
+                        for (&i, v) in targets.iter().zip(row) {
+                            frame[i] = integer(v)?;
                         }
                     }
+                    Step::Close(name) => require(
+                        cursors.remove(name).is_some(),
+                        "1326 24000 Cursor is not open",
+                    )?,
+                    Step::Jump(to) => pc = *to,
+                    Step::Unless(condition, to) => {
+                        if !condition.matches(frame)? {
+                            pc = *to
+                        }
+                    }
+                    Step::Assign(i, e) => {
+                        frame[*i] = integer(e.eval(frame)?)?;
+                    }
+                    Step::Sql(stmt, bindings, targets) => {
+                        let params: Vec<_> = bindings
+                            .iter()
+                            .map(|&i| internal_value(&frame[i]))
+                            .collect();
+                        if targets.is_empty() {
+                            result =
+                                db.statement((*stmt.clone(), Default::default()), &params, arrays)?;
+                        } else {
+                            let Statement::Query(q) = stmt.as_ref() else {
+                                return Err("expected SELECT".into());
+                            };
+                            let (fields, mut rows) = db.select_rows(q, &mut params.iter(), true)?;
+                            require(
+                                fields.len() == targets.len(),
+                                "1222 21000 Different number of columns",
+                            )?;
+                            require(
+                                rows.len() <= 1,
+                                "1172 42000 Result consisted of more than one row",
+                            )?;
+                            if let Some(row) = rows.pop() {
+                                for (&i, v) in targets.iter().zip(row) {
+                                    frame[i] = integer(v)?;
+                                }
+                                result = json!({"affectedRows":1});
+                            } else {
+                                return Err("1329 02000 No data".into());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = outcome {
+                let mut parts = e.split_whitespace();
+                let errno = parts.next().unwrap_or("");
+                let state = parts.next().unwrap_or("");
+                let handler = handlers
+                    .iter()
+                    .find(|(c, _, _)| *c == errno)
+                    .or_else(|| handlers.iter().find(|(c, _, _)| *c == state))
+                    .or_else(|| {
+                        handlers.iter().find(|(c, _, _)| {
+                            state.len() == 5
+                                && if state.starts_with("02") {
+                                    *c == "02"
+                                } else {
+                                    *c == "exception"
+                                }
+                        })
+                    });
+                result = json!({"affectedRows":0});
+                match handler {
+                    Some((_, exit, Some((i, expr)))) => {
+                        frame[*i] = integer(expr.eval(frame)?)?;
+                        if *exit {
+                            break;
+                        }
+                    }
+                    None if errno == "1329" => db.warnings.push((
+                        1329,
+                        "No data - zero rows fetched, selected, or processed".into(),
+                    )),
+                    _ => return Err(e),
                 }
             }
         }
