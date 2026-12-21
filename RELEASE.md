@@ -1,6 +1,6 @@
 # MyLite v0.1.0-rc.5
 
-Install the embedded engine with `npm install --save-dev --save-exact mylite@0.1.0-rc.5`. It includes TypeScript declarations, Node and browser WebAssembly builds and no runtime dependencies.
+Install the embedded engine with `npm install --save-dev --save-exact @ilikelegoz/mylite@0.1.0-rc.5`. It includes TypeScript declarations, Node and browser WebAssembly builds and no runtime dependencies.
 
 This release adds schema-specific stored objects, shared and advisory locks, cursor parameters, error diagnostics and prepared temporal result metadata. The ORM suite covers Prisma migration deployment and replay, TypeORM synchronization, Drizzle histories and Sequelize associations.
 

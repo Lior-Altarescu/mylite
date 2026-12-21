@@ -22,7 +22,7 @@ MyLite is a Rust database for automated tests. The same engine runs inside Node.
 Install the prerelease as a development dependency. The embedded package includes its WebAssembly builds and has no runtime dependencies or install scripts.
 
 ```sh
-npm install --save-dev --save-exact mylite@0.1.0-rc.5
+npm install --save-dev --save-exact @ilikelegoz/mylite@0.1.0-rc.5
 ```
 
 Save the following as `stock.test.mjs` and run `node --test stock.test.mjs`.
@@ -30,7 +30,7 @@ Save the following as `stock.test.mjs` and run `node --test stock.test.mjs`.
 ```js
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { MyLite } from 'mylite';
+import { MyLite } from '@ilikelegoz/mylite';
 
 const seed = new MyLite({ version: '26.10' });
 seed.exec(`
@@ -100,8 +100,8 @@ A procedure selected a row into a local variable, then assigned its value to an 
 
 | Environment | How to start |
 | --- | --- |
-| Node.js | Import `MyLite` from `mylite`. The embedded API is synchronous. |
-| Browser | Import `initMyLite` from `mylite/browser`, then call `const MyLite = await initMyLite()`. Serve the WASM file with the application/wasm MIME type. |
+| Node.js | Import `MyLite` from `@ilikelegoz/mylite`. The embedded API is synchronous. |
+| Browser | Import `initMyLite` from `@ilikelegoz/mylite/browser`, then call `const MyLite = await initMyLite()`. Serve the WASM file with the application/wasm MIME type. |
 | Rust | Use the [source crate](Cargo.toml) as a path dependency. Start with `Database::new()` and `execute(sql, &[])`. |
 | mysql2 or an ORM | Download the complete archive and [start the Unix socket server](GUIDE.md#connect-a-mysql-driver). The included executable targets Linux x86-64. |
 

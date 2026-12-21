@@ -199,7 +199,7 @@ The result is one order with seven units available. Dropping the selected databa
 
 Use `FOR SHARE` for a shared row lock. Within a transaction, another reader can acquire the same shared lock. A competing `FOR UPDATE NOWAIT` fails until the other reader releases it. Named locks acquired with `GET_LOCK(name, 0)` belong to the connection. Repeated acquisitions require matching releases. Commit and rollback preserve them. Reset or close releases them. Use a timeout of zero because positive waits are not implemented.
 
-The npm package exports `MyLite` from `mylite` and `initMyLite` from `mylite/browser`. TypeScript declarations describe object rows, array rows, prepared statements and SQL errors. The native socket executable is distributed separately.
+The npm package exports `MyLite` from `@ilikelegoz/mylite` and `initMyLite` from `@ilikelegoz/mylite/browser`. TypeScript declarations describe object rows, array rows, prepared statements and SQL errors. The native socket executable is distributed separately.
 
 A session shares committed data with its parent. A fork has independent data. Both run in Rust, including in a browser.
 
@@ -240,7 +240,7 @@ The Rust API uses `Database::session()`. Open shared sessions outside transactio
 Use parameter and local names that differ from SQL keywords and unqualified column names. Declare integer locals at the start of the procedure. Each invocation starts with fresh local values. The following example reads five units, reserves two and returns the remaining quantity.
 
 ```js
-import { MyLite } from 'mylite';
+import { MyLite } from '@ilikelegoz/mylite';
 const db = new MyLite();
 try {
   db.exec(`
