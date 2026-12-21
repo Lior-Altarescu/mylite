@@ -1,5 +1,5 @@
 {
-  "name": "@ilikelegoz/mylite",
+  "name": "mylitedb",
   "version": "0.1.0-rc.5",
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",

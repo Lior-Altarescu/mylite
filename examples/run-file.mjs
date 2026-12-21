@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { MyLite } from '@ilikelegoz/mylite';
+import { MyLite } from 'mylitedb';
 
 const file = process.argv[2] ?? new URL('./stock.sql', import.meta.url);
 const sql = await readFile(file, 'utf8');

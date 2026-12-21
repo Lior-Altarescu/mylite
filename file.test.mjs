@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { MyLite } from '@ilikelegoz/mylite';
+import { MyLite } from 'mylitedb';
 
 const script = fileURLToPath(new URL('./examples/run-file.mjs', import.meta.url));
 const file = fileURLToPath(new URL('./examples/stock.sql', import.meta.url));

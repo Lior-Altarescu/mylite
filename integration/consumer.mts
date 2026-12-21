@@ -1,5 +1,5 @@
-import { MyLite } from "@ilikelegoz/mylite";
-import { initMyLite } from "@ilikelegoz/mylite/browser";
+import { MyLite } from "mylitedb";
+import { initMyLite } from "mylitedb/browser";
 const db = new MyLite({ version: "26.10" });
 db.exec("CREATE TABLE books(id INT PRIMARY KEY)");
 const stmt = db.prepare("INSERT INTO books VALUES(?)");
