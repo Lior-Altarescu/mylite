@@ -1,19 +1,19 @@
-![MyLite — a five-pen fixture branches into independent tests with three and five pens](docs/assets/overview.svg)
+![mylitedb — two tests share a starting inventory of five pens. One sells two and the other still has five.](docs/assets/overview.svg)
 
 [![npm](https://img.shields.io/npm/v/mylitedb/next?label=npm%20next)](https://www.npmjs.com/package/mylitedb)
 [![Rust](https://img.shields.io/badge/engine-Rust-b45309)](Cargo.toml)
 [![MySQL comparisons](https://img.shields.io/badge/MySQL-9.7%20%7C%2026.7%20%7C%2026.10-087e77)](COMPATIBILITY.md#phases-4348)
 [![License](https://img.shields.io/badge/license-MIT-854dcb)](LICENSE)
 
-# MyLite
+# mylitedb
 
 Load a MySQL test fixture once. Give every test an independent copy with `fork()`, or open two sessions against the same data to test transaction visibility and row locks.
 
-MyLite is a Rust database for automated tests. The same engine runs inside Node.js and browsers through WebAssembly, or behind a private Unix socket for MySQL clients. No Docker, MySQL installation or runtime npm dependencies are required for the embedded API.
+mylitedb is a Rust database for automated tests. The same engine runs inside Node.js and browsers through WebAssembly, or behind a private Unix socket for MySQL clients. No Docker, MySQL installation or runtime npm dependencies are required for the embedded API.
 
 [Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylite/releases)
 
-> **Release candidate.** MyLite implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
+> **Release candidate.** mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
 
 **Package and checkout versions** · The npm examples use rc.5. The benchmark and comparison tables below describe the rc.4 checkout.
 
@@ -31,7 +31,7 @@ The default install currently gives you rc.5. Use `npm install -D mylitedb@next`
 npm install --save-dev --save-exact mylitedb@0.1.0-rc.5
 ```
 
-If npm cannot find the package, use a local checkout for the file example below. Save the script and SQL file at the repository root and change the import to `import { MyLite } from './index.mjs';`. The checkout includes compiled WebAssembly.
+The package name is `mylitedb`. Its JavaScript API exports the `MyLite` class for Node.js and `initMyLite` for browsers.
 
 ## Run a SQL file
 
@@ -198,7 +198,7 @@ The [raw timings](docs/benchmarks.md) include the previous release on the same h
 
 ## Compatibility
 
-The [differential suite](standalone.sh) runs statements against MyLite and fresh standalone MySQL installations over private Unix sockets. It checks rows, affected counts, selected error numbers and SQLSTATE values. The same cases run on each server.
+The [differential suite](standalone.sh) runs statements against mylitedb and fresh standalone MySQL installations over private Unix sockets. It checks rows, affected counts, selected error numbers and SQLSTATE values. The same cases run on each server.
 
 | Checks in rc.4 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
 | --- | ---: | ---: | ---: |

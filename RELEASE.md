@@ -1,4 +1,4 @@
-# MyLite v0.1.0-rc.4
+# mylitedb v0.1.0-rc.4
 
 Create separate databases, join their tables and test foreign keys across them. This release also adds range protection for selected locking reads, integer cursors and handlers, fractional time truncation and broader Unicode key comparison.
 

@@ -1,4 +1,4 @@
-# MyLite user guide
+# mylitedb user guide
 
 [Overview and installation](README.md) · [Compatibility and test results](COMPATIBILITY.md)
 
@@ -58,7 +58,7 @@ Use a separate handle for each session. Reset clears handles and user variables.
 
 ## Connect a MySQL driver
 
-The optional Rust executable hosts a fresh in-memory database inside its own process. This process shares committed changes between socket connections. An embedded MyLite instance runs separately. The packaged executable targets Linux x86-64. Build from source on a compatible Unix host with the following command.
+The optional Rust executable hosts a fresh in-memory database inside its own process. This process shares committed changes between socket connections. An embedded mylitedb instance runs separately. The packaged executable targets Linux x86-64. Build from source on a compatible Unix host with the following command.
 
 ```sh
 cargo build --release --locked --manifest-path wire/Cargo.toml
