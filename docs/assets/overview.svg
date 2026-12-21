@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 280" width="1120" height="280" role="img" aria-labelledby="title desc">
-  <title id="title">MyLite • In-memory SQL for tests</title>
+  <title id="title">mylitedb • In-memory SQL for tests</title>
   <desc id="desc">A seed with five pens branches into two independent tests. One sells two pens and has three left. The other still sees five.</desc>
   <defs>
     <linearGradient id="bg" x2="1" y2="0.7"><stop stop-color="#0c1629"/><stop offset="1" stop-color="#172f4b"/></linearGradient>
@@ -13,7 +13,7 @@
       <path d="M51 48v20c0 8 34 8 34 0V48M51 58c0 8 34 8 34 0"/>
     </g>
     <text x="103" y="66" font-family="DejaVu Sans Mono, monospace" font-size="21" fill="#61e4ca">RUST  /  WEBASSEMBLY</text>
-    <text x="47" y="159" font-weight="bold" font-size="83" letter-spacing="-4">MyLite</text>
+    <text x="47" y="159" font-weight="bold" font-size="81" letter-spacing="-4">mylitedb</text>
     <text x="51" y="217" font-size="25" fill="#c6dbee">In-memory SQL for tests</text>
     <g fill="none" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round">
       <path d="M675 140H754Q775 140 775 119V95Q775 75 795 75H840M829 65l11 10-11 10" stroke="#ffc17c"/>

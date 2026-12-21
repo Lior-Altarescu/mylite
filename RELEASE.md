@@ -1,4 +1,4 @@
-# MyLite v0.1.0-rc.5
+# mylitedb v0.1.0-rc.5
 
 Install the embedded engine with `npm install --save-dev --save-exact mylitedb@0.1.0-rc.5`. It includes TypeScript declarations, Node and browser WebAssembly builds and no runtime dependencies.
 

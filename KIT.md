@@ -13,16 +13,16 @@ With Node 26 and mysql-wasm 0.4.0 (MySQL 9.7.4), the reproduction command was `n
 | Probe | Observed result | Resolution |
 | --- | --- | --- |
 | Pass the entire core mysql.sql fixture to db.query | MySQL error 1064. SELECT 1 followed by SELECT 2 in one string also fails | Use db.exec for a script. All six statements passed |
-| Read SELECT 1 AS x, NULL AS x through exec | Object output only retained x = null | A single query with rowMode array preserved [1, null]. MyLite supports array mode on whole scripts too |
+| Read SELECT 1 AS x, NULL AS x through exec | Object output only retained x = null | A single query with rowMode array preserved [1, null]. mylitedb supports array mode on whole scripts too |
 | Reuse a session with CREATE TEMPORARY TABLE kit_probe | Error 1050 on the second call | Reset each fixture session, including after SQL errors |
 | Send RESET CONNECTION as SQL to mysql-wasm | Error 1064 | The local mysql2 adapter uses a driver reset operation. mysql-wasm 0.4.0 lacks that public API |
 | Query performance_schema.threads | Error 1049, unknown database | Exclude these probes from the embedded suite |
 
 The published server runner starts Docker and the local live client can also connect through mysql2 over a Unix socket. An in-process JS database needs an adapter. The default mysql-wasm database is test, whereas the kit expects ddl_test. A catalog callback must return an array of rows and use the actual server version. mysql-wasm returns an object with a rows property, so mysql2's tuple destructuring does not work.
 
-## Native MyLite fixture client
+## Native mylitedb fixture client
 
-Use `import { connect } from './sql-ddl-kit.mjs'` for trusted fixtures within MyLite's SQL subset. Each call to sql() accepts a script, returns tab-separated cells and newline-separated rows, then rolls back open transactions and drops temporary tables. Committed tables survive. Errors carry isSqlError and stderr. The adapter does not emulate server error numbers. Unsupported syntax can also produce an error, so do not use it to certify invalid SQL against MySQL.
+Use `import { connect } from './sql-ddl-kit.mjs'` for trusted fixtures within mylitedb's SQL subset. Each call to sql() accepts a script, returns tab-separated cells and newline-separated rows, then rolls back open transactions and drops temporary tables. Committed tables survive. Errors carry isSqlError and stderr. The adapter does not emulate server error numbers. Unsupported syntax can also produce an error, so do not use it to certify invalid SQL against MySQL.
 
 ```js
 const client = await connect();
@@ -59,7 +59,7 @@ The JavaScript adapter translates the kit's schema inventory query into a read f
 
 ## Optional MySQL WASM backend
 
-For comparisons against real MySQL 9.7 use the independent mysql-wasm-kit.mjs adapter. It does not share data or fork state with MyLite.
+For comparisons against real MySQL 9.7 use the independent mysql-wasm-kit.mjs adapter. It does not share data or fork state with mylitedb.
 
 ```js
 import { MySQL } from 'mysql-wasm';
@@ -76,7 +76,7 @@ try {
 }
 ```
 
-To repeat the test, build the sql-ddl-kit checkout with npm ci and npm run build:kit. From MyLite on Node 24 or later run the following.
+To repeat the test, build the sql-ddl-kit checkout with npm ci and npm run build:kit. From mylitedb on Node 24 or later run the following.
 
 ```sh
 npm install --no-save --package-lock=false mysql-wasm@0.4.0

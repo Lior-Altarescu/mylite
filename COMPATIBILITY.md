@@ -1,6 +1,6 @@
-# MyLite compatibility report
+# mylitedb compatibility report
 
-The target is the three newest MySQL release lines in [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). MyLite runs the same embedded Rust engine for all three profiles. Full MySQL compatibility remains open.
+The target is the three newest MySQL release lines in [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). mylitedb runs the same embedded Rust engine for all three profiles. Full MySQL compatibility remains open.
 
 ## Phases 49–54
 
@@ -60,7 +60,7 @@ The generator now copies rows into a second table using INSERT SELECT, mutates b
 
 ## Phases 37–42
 
-[MyLite v0.1.0-rc.3](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3) runs the same Rust implementation in Node, the browser and the local socket server. Fresh standalone reference servers ran in disposable directories with networking disabled. See [live output](live-results.txt), the [comparison runner](changes-live.mjs) and [native regression tests](tests/session_program.rs).
+[mylitedb v0.1.0-rc.3](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3) runs the same Rust implementation in Node, the browser and the local socket server. Fresh standalone reference servers ran in disposable directories with networking disabled. See [live output](live-results.txt), the [comparison runner](changes-live.mjs) and [native regression tests](tests/session_program.rs).
 
 | Phase and behavior | 9.7.4 | 26.7.0 | 26.10.0 |
 | --- | ---: | ---: | ---: |
@@ -82,11 +82,11 @@ All earlier comparison groups ran again, including the 92 SQL cases from rc.2, 1
 - A single-table locking read sorts by ordinary columns before applying LIMIT. The engine tracks matched row IDs. InnoDB can lock additional index ranges, gaps and rows visited by an execution plan. Repeatable reads take a snapshot at transaction start. A concurrent change may cause a stale-snapshot error.
 - Procedures accept integer parameters and locals. Output arguments must be session variables. Control flow is bounded to 100,000 execution steps. Cursors, condition handlers, nested declarations, general variable expressions, multiple result sets and full MySQL error recovery are incomplete. A failing CALL can undo earlier writes in the procedure.
 - Calendar arithmetic counts complete months, years and quarters. Named time zones, permissive invalid dates, fractional time conversions and many format directives remain incomplete.
-- The previous [write, metadata and protocol limitations](#remaining-differences) still apply. In rc.3 MyLite supported a single application schema and a subset of server behavior. A passing suite establishes agreement on the exercised cases only.
+- The previous [write, metadata and protocol limitations](#remaining-differences) still apply. In rc.3 mylitedb supported a single application schema and a subset of server behavior. A passing suite establishes agreement on the exercised cases only.
 
 ## Phases 31–36
 
-[MyLite v0.1.0-rc.2](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2) passed these checks against fresh standalone MySQL servers. The engine and socket server run in Rust. Node drives the comparisons. The test run used no Docker. [View the live results](live-results.txt).
+[mylitedb v0.1.0-rc.2](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2) passed these checks against fresh standalone MySQL servers. The engine and socket server run in Rust. Node drives the comparisons. The test run used no Docker. [View the live results](live-results.txt).
 
 | [SQL comparisons](changes-live.mjs) | 9.7.4 | 26.7.0 | 26.10.0 |
 | --- | ---: | ---: | ---: |
@@ -174,7 +174,7 @@ The new checks also revisit phases 13–18. They cover qualified correlations in
 
 ## Phases 13–18
 
-All six iterations changed the Rust engine. The comparison tools use separate standalone servers on private Unix sockets. MyLite and its tests in this run used no Docker. The native library, Node build and browser build share the SQL implementation. MySQL and mysql2 are reference-test dependencies only.
+All six iterations changed the Rust engine. The comparison tools use separate standalone servers on private Unix sockets. mylitedb and its tests in this run used no Docker. The native library, Node build and browser build share the SQL implementation. MySQL and mysql2 are reference-test dependencies only.
 
 | Reference server | Earlier live checks | New SQL statements | Generated scalar values |
 | --- | ---: | ---: | ---: |
@@ -204,7 +204,7 @@ The combined regression run exposed duplicate COLLATE handling, incompatible for
 
 ## Cycles 7–12
 
-The final run started three standalone MySQL installations in private temporary directories using Unix sockets with networking disabled. Each test used a fresh random schema. MyLite ran locally as Rust compiled to WebAssembly. The reference servers and mysql2 were used only by the test harness. No Docker process or fallback database was involved.
+The final run started three standalone MySQL installations in private temporary directories using Unix sockets with networking disabled. Each test used a fresh random schema. mylitedb ran locally as Rust compiled to WebAssembly. The reference servers and mysql2 were used only by the test harness. No Docker process or fallback database was involved.
 
 | Reference release | Live checks passed | Mismatches |
 | --- | ---: | ---: |
@@ -212,7 +212,7 @@ The final run started three standalone MySQL installations in private temporary 
 | MySQL 26.7.0 | 399/399 | 0 |
 | MySQL 26.10.0 | 399/399 | 0 |
 
-The 399 checks per release consist of 58 checks for the six cycles, eight table-change checks, 207 strict DDL cases, the constraint parent table and 106 constraint probes, two commerce batches and 17 negative partition or spatial cases. Setup statements count as checks when the harness compares successful execution. Each commerce batch compares all returned rows, including totals and precision and scale metadata. The strict DDL and constraint probes compare acceptance only. A rejection can match because MyLite lacks syntax support. The negative partition and spatial checks compare both errno and SQLSTATE. MyLite also rejected a duplicate audit key with 1062 and left both tables unchanged.
+The 399 checks per release consist of 58 checks for the six cycles, eight table-change checks, 207 strict DDL cases, the constraint parent table and 106 constraint probes, two commerce batches and 17 negative partition or spatial cases. Setup statements count as checks when the harness compares successful execution. Each commerce batch compares all returned rows, including totals and precision and scale metadata. The strict DDL and constraint probes compare acceptance only. A rejection can match because mylitedb lacks syntax support. The negative partition and spatial checks compare both errno and SQLSTATE. mylitedb also rejected a duplicate audit key with 1062 and left both tables unchanged.
 
 | Cycle | Rust changes | Scope of the live probes |
 | --- | --- | --- |
@@ -240,7 +240,7 @@ The runner creates and removes its own temporary servers. For memory-backed refe
 
 ## Cycles 4–6
 
-All four previously failing statements from [table-changes-live.js](https://github.com/Lior-Altarescu/sql-ddl-kit/blob/4006ff6/packages/core/test/table-changes-live.js) now execute in the embedded engine. MyLite passed the focused comparisons below. They cover selected behaviors and do not establish complete server or SQL compatibility.
+All four previously failing statements from [table-changes-live.js](https://github.com/Lior-Altarescu/sql-ddl-kit/blob/4006ff6/packages/core/test/table-changes-live.js) now execute in the embedded engine. mylitedb passed the focused comparisons below. They cover selected behaviors and do not establish complete server or SQL compatibility.
 
 | Embedded engine check | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
 | --- | ---: | ---: | ---: |
@@ -260,7 +260,7 @@ Implemented combined default character set, collation and MODIFY, hash partition
 
 ### Cycle 5 — partitioning
 
-Implemented integer hash and linear key routing, range and list bounds, multi-column list keys, dates, YEAR functions and hash subpartitions. The real servers produced the expected catalog rows and error codes in migration-reference.json. MyLite routed the fixture rows and reproduced those catalog rows before and after schema replay. The engine filters persistent rows on reads. There are no separate physical partition files.
+Implemented integer hash and linear key routing, range and list bounds, multi-column list keys, dates, YEAR functions and hash subpartitions. The real servers produced the expected catalog rows and error codes in migration-reference.json. mylitedb routed the fixture rows and reproduced those catalog rows before and after schema replay. The engine filters persistent rows on reads. There are no separate physical partition files.
 
 ### Cycle 6 — migrations and data behavior
 
@@ -270,27 +270,27 @@ The optional server.mjs backend was separately tested with real MySQL. The tests
 
 ## Earlier verification
 
-| Real reference server | Constraint and storage outcomes | Generated definitions accepted by MyLite | Core mysql.sql and extended data exercise | Kit catalog round trip |
+| Real reference server | Constraint and storage outcomes | Generated definitions accepted by mylitedb | Core mysql.sql and extended data exercise | Kit catalog round trip |
 | --- | ---: | ---: | --- | --- |
 | MySQL 9.7.4 | 106/106 | 38/38 | Passed | Passed |
 | MySQL 26.7.0 | 106/106 | 38/38 | Passed | Passed |
 | MySQL 26.10.0 | 106/106 | 38/38 | Passed | Passed |
 
-Each row covers the same suite on a different server. The 318 comparisons cover 106 distinct cases. The 38 replays are the accepted subset. For each version, 68 statements were expected to reject. Ten of those MyLite rejections mention a parser error or unsupported feature. Matching rejection does not establish that the reason or error number agrees. These tests do not measure overall MySQL compatibility.
+Each row covers the same suite on a different server. The 318 comparisons cover 106 distinct cases. The 38 replays are the accepted subset. For each version, 68 statements were expected to reject. Ten of those mylitedb rejections mention a parser error or unsupported feature. Matching rejection does not establish that the reason or error number agrees. These tests do not measure overall MySQL compatibility.
 
 The reference runner launched isolated Docker containers with no external network and a temporary memory-backed data directory. It ran the original six-statement MySQL fixture, exercised decimal calculations and cascading deletion, then compared the actual table inventory after the constraint probes with the kit's expected inventory. The results are in reference.json. The native comparison uses those observations as test data. The engine has no runtime dependency on that file, Docker or mysql-wasm.
 
 ## First three implementation cycles
 
 1. **DDL and integrity.** The core fixture passed with generated tax values and cascading deletion. Initial constraint agreement was 77/106 per version. Implemented ALTER ADD, RENAME and DROP COLUMN, ADD CONSTRAINT, DROP TABLE, fixed-point DECIMAL up to 28 digits, unsigned integer range checks within i64, ENUM, generated columns, CHECK and foreign keys. Parent mutations support restriction, cascading and SET NULL. DDL rebuilds validate existing rows before publication.
-2. **Indexes and storage validation.** The 29 mismatches led to index prefix and expression support, invisible columns, index-width checks, row-format rules, reserved names, engine-specific checks and additional type declarations. This brought agreement to 106/106. Physical storage remains MyLite's persistent in-memory trees. MyISAM, MEMORY and InnoDB settings influence selected checks only.
+2. **Indexes and storage validation.** The 29 mismatches led to index prefix and expression support, invisible columns, index-width checks, row-format rules, reserved names, engine-specific checks and additional type declarations. This brought agreement to 106/106. Physical storage remains mylitedb's persistent in-memory trees. MyISAM, MEMORY and InnoDB settings influence selected checks only.
 3. **Profiles and introspection.** VERSION() and @@version report the selected reference version. VERSION_WITH_UPDATE() reports 9.7.4.1 or 26.10.0.1 and is unavailable in the 26.7 profile, as observed on the servers. These are limited behavioral profiles. The kit's normalized DDL exposed a CHARSET spelling difference that now round-trips. Each profile passed empty-schema capture and two-table capture, re-import and recapture with one foreign key and the renamed column preserved. Each also accepted the kit's generated SQL for every accepted constraint case.
 
 Native regression checks cover failed DDL, branching, unique indexes across ALTER, invisible columns, unique prefix collisions, cascade rollback and SET NULL. The existing three Rust integration tests, Node tests, local live-client check and Chromium smoke test passed. A separate 62-statement comparison used mysql-wasm 0.4.0 on MySQL 9.7 only.
 
 ## Reproduce
 
-First build a separate checkout of sql-ddl-kit at revision 4006ff6 with npm ci and npm run build:kit. From this MyLite directory run the following.
+First build a separate checkout of sql-ddl-kit at revision 4006ff6 with npm ci and npm run build:kit. From this mylitedb directory run the following.
 
 ```sh
 node ddl.test.mjs
@@ -305,7 +305,7 @@ node reference.mjs /path/to/sql-ddl-kit
 
 ## Running the new checks
 
-Run from the MyLite directory. The first command uses recorded observations without Docker. The second adds the built kit checkout. To refresh results, the remaining commands require the three local Docker tags. The server test also uses the optional mysql2 driver and Unix socket setup documented in README.md.
+Run from the mylitedb directory. The first command uses recorded observations without Docker. The second adds the built kit checkout. To refresh results, the remaining commands require the three local Docker tags. The server test also uses the optional mysql2 driver and Unix socket setup documented in README.md.
 
 ```sh
 node verify.mjs
@@ -322,4 +322,4 @@ The migration runner uses the upstream live scripts for table changes, partition
 1. See the phases 19–24 table for stored object, session and transport limits. Views materialize on reads. Wildcard expansion across schema changes can differ from MySQL. The engine remains in memory.
 2. See the phases 13–18 table for expression, data type, charset, JSON and temporal limits. Binary semantics and arbitrary SQL modes remain incomplete.
 3. Spatial support covers POINT values and index metadata using ordinary persistent keys. R-trees, nonzero SRIDs and the full family of geometry functions are outside the current scope. Partition support covers the documented shapes. Arbitrary expressions, complete KEY encoding, partition maintenance and optimizer pruning remain open.
-4. Catalog support covers selected columns in a single schema. The kit inventory adapter translates a specific metadata query. Some ALTER combinations and extended definitions are unsupported. Native error mappings are partial. The full server test matrix is still needed before relying on MyLite for production migrations.
+4. Catalog support covers selected columns in a single schema. The kit inventory adapter translates a specific metadata query. Some ALTER combinations and extended definitions are unsupported. Native error mappings are partial. The full server test matrix is still needed before relying on mylitedb for production migrations.
