@@ -1,9 +1,9 @@
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 
-// Matches the test client's mysql -NBr output for supported MyLite statements.
+// Matches the test client's mysql -NBr output for supported MyLiteDB statements.
 export async function connect(_id, image = "mysql:9.7") {
   if (!image.startsWith("mysql:")) throw new Error("Expected a MySQL fixture");
-  const db = new MyLite({ version: image.split(":")[1] });
+  const db = new MyLiteDB({ version: image.split(":")[1] });
   let closed = false;
   return {
     async sql(input) {
@@ -30,7 +30,7 @@ export async function connect(_id, image = "mysql:9.7") {
 }
 
 // sql-ddl-kit-diff asks for a schema inventory using views, triggers and a
-// correlated subquery. MyLite exposes permanent tables only. Translate that
+// correlated subquery. MyLiteDB exposes permanent tables only. Translate that
 // inventory request here, leaving ordinary SELECT and SHOW to the engine.
 export function catalogQuery(db) {
   const version = db

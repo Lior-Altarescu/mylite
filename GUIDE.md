@@ -15,9 +15,9 @@ node bench.mjs
 The demo applies an UPDATE and a DELETE to a branch and runs a grouped LEFT JOIN on both copies. The original keeps both of Ada's orders totaling 35 and Lin's order totaling 17. The branch shows Ada's new total of 40 and Lin with zero orders.
 
 ```js
-import { MyLite } from './index.mjs';
+import { MyLiteDB } from './index.mjs';
 
-const db = new MyLite();
+const db = new MyLiteDB();
 db.query('CREATE TABLE stock (sku VARCHAR(20) PRIMARY KEY, qty INT NOT NULL DEFAULT 0)');
 db.query('INSERT INTO stock (sku, qty) VALUES (?, ?)', ['pen', 12]);
 
@@ -32,10 +32,10 @@ db.close();
 For a browser, serve the directory over HTTP with the WASM MIME type application/wasm. Run this in a module on that origin.
 
 ```js
-import { initMyLite } from './browser.mjs';
+import { initMyLiteDB } from './browser.mjs';
 import { scenario } from './scenario.mjs';
-const MyLite = await initMyLite();
-console.log(scenario(MyLite));
+const MyLiteDB = await initMyLiteDB();
+console.log(scenario(MyLiteDB));
 ```
 
 Call close() once per instance. A child can outlive its parent. Each query accepts one statement and optional positional parameters. Use strings, safe integers, booleans or null. Bind precise decimal column values as strings. SELECT returns rows as objects. Give duplicate output columns different aliases. INSERT returns affectedRows and insertId. UPDATE returns matched affectedRows and changedRows. DELETE returns affectedRows.
@@ -102,7 +102,7 @@ Use only with trusted local tests. The Unix directory permissions control access
 
 ## Compatibility profiles
 
-Use `new MyLite({ version: '9.7' })`, `new MyLite({ version: '26.7' })` or `new MyLite({ version: '26.10' })`. The default is 26.10. Forks retain this selection. The profile controls version reporting and the availability of VERSION_WITH_UPDATE(). The supported DDL subset is shared.
+Use `new MyLiteDB({ version: '9.7' })`, `new MyLiteDB({ version: '26.7' })` or `new MyLiteDB({ version: '26.10' })`. The default is 26.10. Forks retain this selection. The profile controls version reporting and the availability of VERSION_WITH_UPDATE(). The supported DDL subset is shared.
 
 See [the compatibility report](COMPATIBILITY.md) for measurements, commands and gaps.
 
@@ -150,7 +150,7 @@ REPLACE and duplicate-key updates reject tables with triggers. Conflicts involvi
 ## Transactions and scripts
 
 ```js
-const db = new MyLite();
+const db = new MyLiteDB();
 db.exec("CREATE TABLE ledger (id INT PRIMARY KEY, amount INT); INSERT INTO ledger VALUES (1, 10)");
 try {
   db.query("START TRANSACTION");
@@ -200,7 +200,7 @@ The result is one order with seven units available. Dropping the selected databa
 A session shares committed data with its parent. A fork has independent data. Both run in Rust, including in a browser.
 
 ```js
-const store = new MyLite();
+const store = new MyLiteDB();
 store.exec(`
   CREATE TABLE stock(id INT PRIMARY KEY, qty INT);
   CREATE TABLE audit_log(n INT);
@@ -236,8 +236,8 @@ The Rust API uses `Database::session()`. Open shared sessions outside transactio
 Use parameter and local names that differ from SQL keywords and unqualified column names. Declare integer locals at the start of the procedure. Each invocation starts with fresh local values. The following example reads five units, reserves two and returns the remaining quantity.
 
 ```js
-import { MyLite } from 'mylitedb';
-const db = new MyLite();
+import { MyLiteDB } from 'mylitedb';
+const db = new MyLiteDB();
 try {
   db.exec(`
     CREATE TABLE stock (id INT PRIMARY KEY, qty INT);

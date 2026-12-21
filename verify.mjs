@@ -11,6 +11,7 @@ const run = (file, ...args) =>
   });
 for (const file of [
   "test.mjs",
+  "exports.test.mjs",
   "relational.test.mjs",
   "transactions.test.mjs",
   "kit.test.mjs",

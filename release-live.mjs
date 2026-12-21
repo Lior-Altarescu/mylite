@@ -1,4 +1,4 @@
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
@@ -57,7 +57,7 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
   });
   const schema = "release_" + process.pid;
   await c.query("CREATE DATABASE " + schema);
-  const db = new MyLite({ version: v.slice(0, v.lastIndexOf(".")) });
+  const db = new MyLiteDB({ version: v.slice(0, v.lastIndexOf(".")) });
   try {
     await c.query("USE " + schema);
     for (const [phase, sqls] of Object.entries({

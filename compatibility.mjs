@@ -1,5 +1,5 @@
 import { catalogQuery } from "./sql-ddl-kit.mjs";
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,7 +13,7 @@ const { constraintCases } = await import(
   )
 );
 for (const [version, oracle] of Object.entries(ref.servers)) {
-  const db = new MyLite({ version });
+  const db = new MyLiteDB({ version });
   assert.equal(db.query("SELECT VERSION() AS v").rows[0].v, oracle.version);
   if (oracle.updateVersion === null)
     assert.throws(() => db.query("SELECT VERSION_WITH_UPDATE()"));
@@ -82,7 +82,7 @@ for (const [version, oracle] of Object.entries(ref.servers)) {
     pathToFileURL(resolve(process.argv[2], "packages/diff/dist/index.js"))
   );
   const config = { dialect: "mysql", version };
-  const sample = new MyLite({ version });
+  const sample = new MyLiteDB({ version });
   assert.equal(
     (
       await introspectSchema(catalogQuery(sample), config, "ddl_test")
@@ -98,7 +98,7 @@ for (const [version, oracle] of Object.entries(ref.servers)) {
   assert.equal(buildSchema(snapshot.sql, config).relationships.length, 1);
   assert.match(snapshot.sql, /details/);
   assert.doesNotMatch(snapshot.sql, /priority/);
-  const restored = new MyLite({ version });
+  const restored = new MyLiteDB({ version });
   restored.exec(snapshot.sql);
   assert.equal(
     (await introspectSchema(catalogQuery(restored), config, "ddl_test")).sql,
@@ -106,7 +106,7 @@ for (const [version, oracle] of Object.entries(ref.servers)) {
   );
   restored.close();
   sample.close();
-  const replay = new MyLite({ version });
+  const replay = new MyLiteDB({ version });
   replay.exec(parent);
   let replayed = 0;
   for (const { sql, table } of cases) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 const { default: mysql } = await import(resolve(process.argv[3]));
 const cases = [
   "CREATE TABLE sales(id INT PRIMARY KEY, dept INT, qty INT)",
@@ -90,7 +90,7 @@ const cases = [
   "SELECT NOW(3)=CURRENT_TIMESTAMP(3) AS same_time, DATE(NOW())=CURDATE() AS same_day",
 ];
 async function compare(v) {
-  const db = new MyLite({ version: v.slice(0, v.lastIndexOf(".")) });
+  const db = new MyLiteDB({ version: v.slice(0, v.lastIndexOf(".")) });
   const server = await mysql.createConnection({
     socketPath: resolve(process.argv[2], v + ".s"),
     user: "root",

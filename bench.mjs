@@ -1,5 +1,5 @@
-import { MyLite } from './index.mjs';
-const db = new MyLite();
+import { MyLiteDB } from './index.mjs';
+const db = new MyLiteDB();
 db.query('CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL)');
 const insert='INSERT INTO users (name) VALUES (?)';
 let count=0;

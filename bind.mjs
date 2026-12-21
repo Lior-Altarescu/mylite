@@ -19,7 +19,7 @@ function arrays(options) {
   return mode === "array";
 }
 export function bind(Database) {
-  return class MyLite {
+  return class MyLiteDB {
     #db;
     constructor(options = {}) {
       this.#db =
@@ -28,10 +28,10 @@ export function bind(Database) {
           : Database.for_version(options.version ?? "26.10");
     }
     session() {
-      return new MyLite(this.#db.session());
+      return new MyLiteDB(this.#db.session());
     }
     fork() {
-      return new MyLite(this.#db.fork());
+      return new MyLiteDB(this.#db.fork());
     }
     prepare(sql) {
       const id = call(() => String(this.#db.prepare(sql)));

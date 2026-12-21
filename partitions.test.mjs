@@ -1,11 +1,11 @@
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 const references = JSON.parse(
   readFileSync(new URL("./migration-reference.json", import.meta.url)),
 );
 for (const version of ["9.7", "26.7", "26.10"]) {
-  const db = new MyLite({ version });
+  const db = new MyLiteDB({ version });
   const ref = references[version];
   db.exec(ref.generated);
   db.exec(
@@ -37,7 +37,7 @@ for (const version of ["9.7", "26.7", "26.10"]) {
       ref.catalog,
     );
   check(db);
-  const copy = new MyLite({ version });
+  const copy = new MyLiteDB({ version });
   for (const { Tables_in_ddl_test: t } of db.query("SHOW TABLES").rows)
     copy.query(db.query("SHOW CREATE TABLE " + t).rows[0]["Create Table"]);
   check(copy);

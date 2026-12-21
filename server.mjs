@@ -1,5 +1,5 @@
 // Explicit Node-only backend for tests requiring actual server semantics.
-// No implicit fallback from MyLite. Each call owns one isolated server.
+// No implicit fallback from MyLiteDB. Each call owns one isolated server.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, mkdir, chmod, rm } from "node:fs/promises";

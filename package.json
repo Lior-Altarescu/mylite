@@ -5,8 +5,14 @@
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",
   "exports": {
-    ".": "./index.mjs",
-    "./browser": "./browser.mjs"
+    ".": {
+      "types": "./index.d.mts",
+      "default": "./index.mjs"
+    },
+    "./browser": {
+      "types": "./browser.d.mts",
+      "default": "./browser.mjs"
+    }
   },
   "scripts": {
     "test": "node verify.mjs",
@@ -24,6 +30,15 @@
     "GUIDE.md",
     "docs",
     "live-results.txt",
-    "bench.mjs"
-  ]
+    "bench.mjs",
+    "index.d.mts",
+    "browser.d.mts"
+  ],
+  "types": "./index.d.mts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lior-Altarescu/mylitedb.git"
+  },
+  "homepage": "https://github.com/Lior-Altarescu/mylitedb#readme",
+  "bugs": "https://github.com/Lior-Altarescu/mylitedb/issues"
 }

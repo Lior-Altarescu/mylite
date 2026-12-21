@@ -40,12 +40,12 @@ Run `node kit.test.mjs` locally. For the additional integration check I copied t
 The Rust engine now runs the published MySQL fixture directly. To capture a schema before the fixture drops its tables, run its CREATE and ALTER statements first. The following example uses a smaller schema.
 
 ```js
-import { MyLite } from './index.mjs';
+import { MyLiteDB } from './index.mjs';
 import { catalogQuery } from './sql-ddl-kit.mjs';
 import { introspectSchema } from 'sql-ddl-kit-diff';
 
 const target = { dialect: 'mysql', version: '26.10' };
-const db = new MyLite(target);
+const db = new MyLiteDB(target);
 try {
   db.exec('CREATE TABLE items (id INT PRIMARY KEY); ALTER TABLE items ADD label VARCHAR(80)');
   const snapshot = await introspectSchema(catalogQuery(db), target, 'ddl_test');

@@ -14,4 +14,4 @@ Use this prerelease for trusted tests. Schema isolation for stored objects, Inno
 - `mylite-0.1.0-rc.4.tar.gz` includes the source, tests, WebAssembly builds and Linux x86-64 executable. Keep the passwordless socket private.
 - `SHA256SUMS` covers both archives. Run `sha256sum -c SHA256SUMS --ignore-missing` in the download directory.
 
-[Quick start](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.4/README.md) · [How it works](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.4/README.md#how-it-works) · [Coverage and limits](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.4/COMPATIBILITY.md)
+[Quick start](https://github.com/Lior-Altarescu/mylitedb/blob/v0.1.0-rc.4/README.md) · [How it works](https://github.com/Lior-Altarescu/mylitedb/blob/v0.1.0-rc.4/README.md#how-it-works) · [Coverage and limits](https://github.com/Lior-Altarescu/mylitedb/blob/v0.1.0-rc.4/COMPATIBILITY.md)

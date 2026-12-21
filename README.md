@@ -11,11 +11,11 @@ Load a MySQL test fixture once. Give every test an independent copy with `fork()
 
 mylitedb is a Rust database for automated tests. The same engine runs inside Node.js and browsers through WebAssembly, or behind a private Unix socket for MySQL clients. No Docker, MySQL installation or runtime npm dependencies are required for the embedded API.
 
-[Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylite/releases)
+[Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylitedb/releases)
 
 > **Release candidate.** mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
 
-**Package and checkout versions** · The npm examples use rc.5. The benchmark and comparison tables below describe the rc.4 checkout.
+**Package and checkout versions** · The examples use the rc.6 API. Update Node.js imports to `MyLiteDB` and browser imports to `initMyLiteDB`. The previous names have been removed. The benchmark and comparison tables describe the rc.4 engine in this checkout.
 
 ## Quick start
 
@@ -25,13 +25,13 @@ Install [`mylitedb` from npm](https://www.npmjs.com/package/mylitedb) in your No
 npm install -D mylitedb
 ```
 
-The default install currently gives you rc.5. Use `npm install -D mylitedb@next` to follow prereleases, or pin the version tested here.
+These examples require rc.6. To pin this version, run the following command.
 
 ```sh
-npm install --save-dev --save-exact mylitedb@0.1.0-rc.5
+npm install --save-dev --save-exact mylitedb@0.1.0-rc.6
 ```
 
-The package name is `mylitedb`. Its JavaScript API exports the `MyLite` class for Node.js and `initMyLite` for browsers.
+The package name is `mylitedb` in both environments. Use `mylitedb/browser` for browser imports.
 
 ## Run a SQL file
 
@@ -47,11 +47,11 @@ INSERT INTO stock (sku, qty) VALUES ('pen', 5), ('pad', 8);
 
 ```js
 import { readFile } from 'node:fs/promises';
-import { MyLite } from 'mylitedb';
+import { MyLiteDB } from 'mylitedb';
 
 const file = process.argv[2] ?? new URL('./stock.sql', import.meta.url);
 const sql = await readFile(file, 'utf8');
-const db = new MyLite();
+const db = new MyLiteDB();
 try {
   db.exec(sql);
   db.query('UPDATE stock SET qty = qty - ? WHERE sku = ?', [2, 'pen']);
@@ -81,12 +81,12 @@ To use another fixture with the same table and columns, run `node run-file.mjs .
 Serve `stock.sql` alongside your page. In a browser project that resolves npm imports, fetch the script from the same origin and check the response before executing it.
 
 ```js
-import { initMyLite } from 'mylitedb/browser';
+import { initMyLiteDB } from 'mylitedb/browser';
 
-const MyLite = await initMyLite();
+const MyLiteDB = await initMyLiteDB();
 const response = await fetch('./stock.sql');
 if (!response.ok) throw new Error(`HTTP ${response.status}`);
-const db = new MyLite();
+const db = new MyLiteDB();
 try {
   db.exec(await response.text());
   console.log(db.query('SELECT qty FROM stock WHERE sku = ?', ['pen']).rows);
@@ -105,9 +105,9 @@ Save the following as `stock.test.mjs` and run `node --test stock.test.mjs`.
 ```js
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { MyLite } from 'mylitedb';
+import { MyLiteDB } from 'mylitedb';
 
-const seed = new MyLite({ version: '26.10' });
+const seed = new MyLiteDB({ version: '26.10' });
 seed.exec(`
   CREATE TABLE stock (sku VARCHAR(16) PRIMARY KEY, qty INT NOT NULL);
   INSERT INTO stock VALUES ('pen', 5);
@@ -175,8 +175,8 @@ A procedure selected a row into a local variable, then assigned its value to an 
 
 | Environment | How to start |
 | --- | --- |
-| Node.js | Import `MyLite` from `mylitedb`. The embedded API is synchronous. |
-| Browser | Import `initMyLite` from `mylitedb/browser`, then call `const MyLite = await initMyLite()`. Serve the WASM file with the application/wasm MIME type. |
+| Node.js | Import `MyLiteDB` from `mylitedb`. The embedded API is synchronous. |
+| Browser | Import `initMyLiteDB` from `mylitedb/browser`, then call `const MyLiteDB = await initMyLiteDB()`. Serve the WASM file with the application/wasm MIME type. |
 | Rust | Use the [source crate](Cargo.toml) as a path dependency. Start with `Database::new()` and `execute(sql, &[])`. |
 | mysql2 or an ORM | Download the complete archive and [start the Unix socket server](GUIDE.md#connect-a-mysql-driver). The included executable targets Linux x86-64. |
 
@@ -228,6 +228,6 @@ node bench.mjs
 
 Use trusted SQL and synthetic data. The optional socket accepts passwordless connections and relies on private directory permissions. Keep it accessible only to the test user. The embedded API starts no listener.
 
-The [release](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.4) includes a JavaScript package, a complete archive and SHA256SUMS. Download the checksums alongside either archive and run `sha256sum -c SHA256SUMS --ignore-missing`. Release checks cover credentials, personal email addresses, certificates and local paths in source files and compiled assets.
+The [release](https://github.com/Lior-Altarescu/mylitedb/releases/tag/v0.1.0-rc.4) includes a JavaScript package, a complete archive and SHA256SUMS. Download the checksums alongside either archive and run `sha256sum -c SHA256SUMS --ignore-missing`. Release checks cover credentials, personal email addresses, certificates and local paths in source files and compiled assets.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.txt) · [sql-ddl-kit license](SQL-DDL-KIT-LICENSE.txt) · [Build and verify](GUIDE.md#verification-and-builds)

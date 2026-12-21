@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { MyLite } from "./index.mjs";
+import { MyLiteDB } from "./index.mjs";
 const { default: mysql } = await import(resolve(process.argv[3]));
 async function compare(version) {
   const schema = "mylite_" + randomUUID().replaceAll("-", "");
@@ -14,7 +14,7 @@ async function compare(version) {
     charset: "utf8mb4",
   };
   const server = await mysql.createConnection(config);
-  const db = new MyLite({ version: profile });
+  const db = new MyLiteDB({ version: profile });
   let count = 0;
   const run = async (sql, local = db, remote = server) => {
     let rows, error;
