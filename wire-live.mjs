@@ -55,6 +55,19 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
       count++;
     };
     await run("SELECT VERSION() AS v");
+    await run("SELECT @@collation_connection AS mode");
+    await run("CREATE TABLE amounts(id INT PRIMARY KEY,n INT)");
+    await run("INSERT INTO amounts VALUES(1,10)");
+    await run(
+      "INSERT INTO amounts VALUES(?,?) AS incoming ON DUPLICATE KEY UPDATE n=incoming.n",
+      [1, 10],
+    );
+    await run(
+      "INSERT INTO amounts VALUES(?,?) AS incoming ON DUPLICATE KEY UPDATE n=incoming.n",
+      [1, 11],
+    );
+    await run("SELECT n FROM amounts WHERE id=1");
+    await run("DROP TABLE amounts");
     await run(
       "CREATE TABLE t(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(50) UNIQUE,n INT)",
     );

@@ -4,7 +4,7 @@ use syntax::{ident, word};
 
 #[derive(Clone)]
 pub(crate) enum Command {
-    Warnings,
+    Warnings(diagnostics::Report),
     Control(prepared::Control),
     Sql(Statement, syntax::Options),
     Define(String, Program),
@@ -409,6 +409,11 @@ impl Database {
         let mut ids = vec![];
         let mut d = diagnostics::Diagnostics {
             relaxed: self.relaxed,
+            found_rows: self.found_rows,
+            preserve_zero: self
+                .mode
+                .as_ref()
+                .is_some_and(|m| m.split(',').any(|x| x == "NO_AUTO_VALUE_ON_ZERO")),
             ..Default::default()
         };
         if !self

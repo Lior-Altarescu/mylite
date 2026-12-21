@@ -2,9 +2,40 @@
 
 The target is the three newest MySQL release lines in [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). MyLite runs the same embedded Rust engine for all three profiles. Full MySQL compatibility remains open.
 
+## Phases 31–36
+
+[MyLite v0.1.0-rc.2](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2) passed these checks against fresh standalone MySQL servers. The engine and socket server run in Rust. Node drives the comparisons. The test run used no Docker. [View the live results](live-results.txt).
+
+| [SQL comparisons](changes-live.mjs) | 9.7.4 | 26.7.0 | 26.10.0 |
+| --- | ---: | ---: | ---: |
+| 31 · INSERT SELECT, self-copy, source parameters, failed batch atomicity and rollback | 14/14 | 14/14 | 14/14 |
+| 32 · INSERT IGNORE, REPLACE, NULL keys, multiple unique conflicts and warnings | 15/15 | 15/15 | 15/15 |
+| 33 · ON DUPLICATE KEY UPDATE, incoming aliases, VALUES warnings and changed counts | 14/14 | 14/14 | 14/14 |
+| 34 · NO_AUTO_VALUE_ON_ZERO, strict integer bounds, clipping, SHOW WARNINGS and SHOW ERRORS | 19/19 | 19/19 | 19/19 |
+| 35 · Connection collations, accented comparisons, unique keys, LIKE and ESCAPE | 18/18 | 18/18 | 18/18 |
+| 36 · SHOW INDEX, SHOW FULL COLUMNS and migration steps | 12/12 | 12/12 | 12/12 |
+| **New SQL comparisons** | **92/92** | **92/92** | **92/92** |
+
+The [wire checks](wire-live.mjs) passed 26 comparisons on each profile, including prepared upserts and the connection collation. The [client suite](integration/orm.mjs) ran basic CRUD with Drizzle, TypeORM, Sequelize and Prisma. It also used Sequelize’s query interface to create and populate a table, add a column and unique index, inspect the schema, update data, remove the index and column, rename the table, confirm surviving rows and drop the table.
+
+The earlier 399, 84 and 106 comparison groups, 49 diagnostics, profile, DDL and math cases, 10,894 scalar values and 2,116 generated statements passed per profile. Generated workloads use the four seeds listed below. The release checks also passed 25 Rust integration tests, Node regressions, sql-ddl-kit checks and Chromium smoke tests.
+
+### How to interpret the results
+
+The same scenarios run on all three versions. Counts include setup and teardown. The new SQL suite compares ordered rows, affected counts or the error number and SQLSTATE. It selects utf8mb4_0900_ai_ci explicitly because mysql2 can negotiate a different collation. It disables FOUND_ROWS for changed-row comparisons. The protocol suite separately exercises mysql2’s default FOUND_ROWS behavior. Follow the [release check instructions](#reproduce-the-release-checks) to rerun the suites.
+
+### Remaining differences
+
+- **Writes** — Triggered tables reject REPLACE and duplicate-key updates. Multi-index conflict order, foreign-key cascades during replacement, generated IDs and some IGNORE conversions can differ from InnoDB.
+- **Diagnostics and text** — Only selected SQL modes and conversion warnings are implemented. Parser errors and stored program diagnostics are incomplete. Unicode comparisons use approximate weights, with partial support for connection and column collation combinations.
+- **Migrations** — The tested Sequelize flow covers one schema and one ordinary table. Index cardinality uses local key counts. Server statistics, expression indexes, privileges, table options and other migration tools can differ.
+- **Engine and protocol** — Multiple application schemas, stored program control flow, named time zones, lock scheduling, gap locks and complete packet and result metadata remain open. The socket accepts requests up to 8 MiB.
+
+Keep application-specific integration tests on real MySQL for these areas. The remaining sections record earlier iterations.
+
 ## Phases 25–30
 
-The release candidate passed the following comparisons against **each** of MySQL 9.7.4, 26.7.0 and 26.10.0. [Live output](live-results.txt) includes repeated runs on the three profiles. These counts describe a finite suite. They do not establish a percentage of the MySQL specification.
+The release candidate passed the following comparisons against **each** of MySQL 9.7.4, 26.7.0 and 26.10.0. These groups were rerun for the second release candidate. These counts describe a finite suite. They do not establish a percentage of the MySQL specification.
 
 | Phase | Evidence and scope |
 | --- | --- |
@@ -46,7 +77,7 @@ The latest run used fresh standalone installations of all three releases over pr
 
 The three profiles repeat the same cases. Most comparisons are individual scalar values from batched queries. Setup statements are included. These results cover the tested inputs only. The official command-line client from each distribution also connected, read the selected version, inserted two rows and returned a sum of 10. All 18 native Rust integration tests passed, along with the Node regression suite, Chromium checks and the 62 earlier mysql-wasm comparisons.
 
-[database-live.mjs](database-live.mjs) compares rows, DML affected counts, selected errors and successful execution. It explicitly disables the mysql2 IGNORE_SPACE client flag to match a default session. [wire-live.mjs](wire-live.mjs) compares two mysql2 connections to the native executable against two connections to each reference server. It checks repeated prepared execution, nullable and Unicode values, rollback, NOWAIT and a two-writer deadlock. The deadlock test compares one successful statement and one 1213/40001 error, allowing the victim to differ. See the [setup instructions](README.md#connect-a-mysql-driver) and [native regressions](tests/database.rs).
+[database-live.mjs](database-live.mjs) compares rows, DML affected counts, selected errors and successful execution. It explicitly disables the mysql2 IGNORE_SPACE client flag to match a default session. [wire-live.mjs](wire-live.mjs) compares two mysql2 connections to the native executable against two connections to each reference server. It checks repeated prepared execution, nullable and Unicode values, rollback, NOWAIT and a two-writer deadlock. The deadlock test compares one successful statement and one 1213/40001 error, allowing the victim to differ. See the [setup instructions](GUIDE.md#connect-a-mysql-driver) and [native regressions](tests/database.rs).
 
 | Phase | Added | Remaining differences |
 | --- | --- | --- |
@@ -123,7 +154,7 @@ node verify.mjs /path/to/sql-ddl-kit
 bash standalone.sh /path/to/mysql-installations /path/to/sql-ddl-kit /path/to/mysql2/promise.js
 ```
 
-The runner creates and removes its own temporary servers. For memory-backed reference files on Linux, set TMPDIR to /dev/shm if it has enough free space. See README.md for the build toolchain and session examples.
+The runner creates and removes its own temporary servers. For memory-backed reference files on Linux, set TMPDIR to /dev/shm if it has enough free space. See GUIDE.md for the build toolchain and session examples.
 
 ## Cycles 4–6
 

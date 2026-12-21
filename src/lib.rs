@@ -48,6 +48,7 @@ type Result<T> = std::result::Result<T, String>;
 pub struct Database {
     blocker: Option<u32>,
     wire_columns: bool,
+    found_rows: bool,
     cache: prepared::Cache,
     shared: Option<session::Session>,
     touched: Vec<(String, u64)>,
@@ -61,10 +62,12 @@ pub struct Database {
     temporary: rpds::RedBlackTreeSet<String>,
     catalog: Option<String>,
     session_id: u32,
+    connection_collation: Option<&'static str>,
     zone: Option<String>,
     read_committed: bool,
     mode: Option<String>,
     warnings: Vec<(u16, String)>,
+    has_error: bool,
     socket: Option<String>,
     relaxed: bool,
     version: Version,
@@ -124,6 +127,15 @@ fn relation(f: &TableFactor) -> Result<(String, String)> {
     ))
 }
 impl Database {
+    pub fn configure_client(&mut self, found_rows: bool, charset: u8) {
+        self.found_rows = found_rows;
+        self.connection_collation = match charset {
+            45 => Some("utf8mb4_general_ci"),
+            46 => Some("utf8mb4_bin"),
+            224 => Some("utf8mb4_unicode_ci"),
+            _ => None,
+        };
+    }
     pub fn set_socket(&mut self, path: String) {
         self.socket = Some(path);
     }
@@ -182,7 +194,8 @@ impl Database {
         let mut params = args.iter();
         // The draft owns only persistent roots until a write. Publish after all validation.
         let mut draft = self.clone();
-        let mutations = matches!(stmt, Statement::Update { .. } | Statement::Delete(_));
+        let mutations = matches!(stmt, Statement::Update { .. } | Statement::Delete(_))
+            || matches!(&stmt,Statement::Insert(i) if i.on.is_some()||i.replace_into);
         let validate = !matches!(
             stmt,
             Statement::Query(_) | Statement::Use(_) | Statement::ShowCreate { .. }
@@ -252,11 +265,42 @@ impl Database {
             return Err("system catalog tables unsupported".into());
         }
         match stmt {
-            Statement::ExplainTable { table_name, .. } => {
-                Ok(self.table(&single(&table_name)?.value)?.describe(arrays))
+            Statement::SetNames {
+                charset_name,
+                collation_name,
+            } => {
+                require(
+                    charset_name.eq_ignore_ascii_case("utf8mb4"),
+                    "unsupported connection character set",
+                )?;
+                self.connection_collation = collation_name
+                    .as_deref()
+                    .map(collation::resolve)
+                    .transpose()?;
+                Ok(json!({"affectedRows":0}))
             }
+            Statement::SetNamesDefault {} => {
+                self.connection_collation = None;
+                Ok(json!({"affectedRows":0}))
+            }
+            Statement::ShowVariable { variable } => {
+                let [kind, from, name] = variable.as_slice() else {
+                    return Err("unsupported SHOW".into());
+                };
+                require(
+                    matches!(
+                        kind.value.to_ascii_uppercase().as_str(),
+                        "INDEX" | "INDEXES" | "KEYS"
+                    ) && matches!(from.value.to_ascii_uppercase().as_str(), "FROM" | "IN"),
+                    "unsupported SHOW",
+                )?;
+                Ok(self.table(&name.value)?.show_indexes(&name.value, arrays))
+            }
+            Statement::ExplainTable { table_name, .. } => Ok(self
+                .table(&single(&table_name)?.value)?
+                .describe(arrays, false)),
             Statement::ShowColumns {
-                full: false,
+                full,
                 extended: false,
                 show_options: o,
             } if o.filter_position.is_none() && o.limit.is_none() => {
@@ -264,7 +308,7 @@ impl Database {
                     .show_in
                     .and_then(|i| i.parent_name)
                     .ok_or("expected table")?;
-                Ok(self.table(&single(&name)?.value)?.describe(arrays))
+                Ok(self.table(&single(&name)?.value)?.describe(arrays, full))
             }
             Statement::ShowVariables {
                 filter: Some(ShowStatementFilter::Like(key)),
@@ -535,10 +579,24 @@ impl Database {
                 if let Some(view) = self.views.get(&table_name(&i.table_name)?.value) {
                     i.table_name = ObjectName(vec![Ident::new(writable_view(view)?.0)]);
                 }
+                if i.replace_into || i.on.is_some() {
+                    let target = &table_name(&i.table_name)?.value;
+                    require(
+                        !self.triggers.iter().any(|(_, t)| &t.table == target),
+                        "conflict writes on tables with triggers are unsupported",
+                    )?;
+                }
+                // Materialize before editing the destination, including self-inserts.
+                let source = match i.source.as_deref() {
+                    Some(q) if !matches!(*q.body, SetExpr::Values(_)) => {
+                        Some(self.select_rows(q, args, true)?)
+                    }
+                    _ => None,
+                };
                 self.write_rows(
                     table_name(&i.table_name)?.value.clone(),
                     "INSERT",
-                    |t, ids, before, d| t.insert(i, args, ids, before, d),
+                    |t, ids, before, d| t.insert(i, source, args, ids, before, d),
                 )
             }
             Statement::Update {
@@ -609,6 +667,7 @@ impl Database {
             tables: self.tables.clone(),
             temporary: self.temporary.clone(),
             catalog: self.catalog.clone(),
+            connection_collation: self.connection_collation,
             zone: self.zone.clone(),
             read_committed: self.read_committed,
             mode: self.mode.clone(),
@@ -625,11 +684,13 @@ impl Database {
         self.cache.reset();
         self.abort();
         self.refresh();
+        self.connection_collation = None;
         self.zone = None;
         self.read_committed = false;
         self.relaxed = false;
         self.mode = None;
         self.warnings.clear();
+        self.has_error = false;
         for name in self.temporary.iter() {
             self.tables.remove_mut(name);
         }

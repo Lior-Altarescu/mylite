@@ -40,6 +40,7 @@ node native-live.mjs "$scratch" "$driver" "$kit"
 node phase-live.mjs "$scratch" "$driver"
 node scalar-matrix.mjs "$scratch" "$driver"
 node database-live.mjs "$scratch" "$driver"
+node changes-live.mjs "$scratch" "$driver"
 cargo build --locked --release --manifest-path wire/Cargo.toml
 timeout 90 node wire-live.mjs "$scratch" "$driver" "${CARGO_TARGET_DIR:-wire/target}/release/mylite-wire"
 # Optional upstream regression and client suites. Use only on the disposable servers above.

@@ -51,6 +51,7 @@ impl Database {
         };
         let mut other = hub.borrow().committed.fork();
         other.catalog = None;
+        other.connection_collation = None;
         other.zone = None;
         other.read_committed = false;
         other.relaxed = false;
@@ -122,22 +123,40 @@ impl Database {
     }
     pub(super) fn command(&mut self, c: Command, args: &[Value], arrays: bool) -> Result<Value> {
         self.blocker = None;
-        if matches!(c, Command::Warnings) {
+        if let Command::Warnings(request) = c {
             require(args.is_empty(), "unused parameters")?;
-            return Ok(self.show_warnings(arrays));
+            return Ok(self.show_warnings(arrays, request));
         }
-        if matches!(&c, Command::Sql(Statement::Query(_), _)) && !self.warnings.is_empty() {
-            let result = self.execute_command(c, args, arrays);
+        let reading = matches!(&c, Command::Sql(Statement::Query(_), _));
+        if !reading {
             self.warnings.clear();
-            return result;
+            self.has_error = false;
         }
-        self.warnings.clear();
-        self.execute_command(c, args, arrays)
+        let result = self.execute_command(c, args, arrays);
+        if reading {
+            self.warnings.clear();
+            self.has_error = false;
+        }
+        if let Err(msg) = &result {
+            let mut parts = msg.splitn(3, ' ');
+            if let (Some(code), Some(state), Some(message)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if let Ok(code) = code.parse::<u16>() {
+                    if state.len() == 5 {
+                        self.warnings = vec![(code, message.to_owned())];
+                        self.has_error = true;
+                    }
+                }
+            }
+        }
+        result
     }
     fn execute_command(&mut self, mut c: Command, args: &[Value], arrays: bool) -> Result<Value> {
         if let Command::Control(control) = c {
             return self.prepared_control(control, args, arrays);
         }
+        collation::begin_statement(self.connection_collation);
         temporal::begin_statement(self.zone.as_deref());
         let locking = matches!(&c,Command::Sql(Statement::Query(q),_) if !q.locks.is_empty());
         if self.shared.is_none() && !locking {
@@ -198,6 +217,9 @@ impl Database {
                     | Use(_)
                     | ExplainTable { .. }
                     | ShowColumns { .. }
+                    | ShowVariable { .. }
+                    | SetNames { .. }
+                    | SetNamesDefault {}
                     | ShowVariables { .. }
                     | ShowTables { .. }
                     | ShowCreate { .. }

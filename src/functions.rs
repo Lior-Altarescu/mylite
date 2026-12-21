@@ -24,7 +24,7 @@ pub(super) fn accepts(name: &str, n: usize) -> bool {
         _ => false,
     }
 }
-fn string(c: &Cell) -> String {
+pub(super) fn string(c: &Cell) -> String {
     match c {
         Text(t) => t.clone(),
         Collated(v) => v.raw.clone(),

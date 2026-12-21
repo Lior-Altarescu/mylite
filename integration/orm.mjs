@@ -111,6 +111,67 @@ async function run(socketPath) {
       await p.$disconnect();
     }
   });
+  const migrationDb = new Sequelize("ddl_test", "root", "", {
+    dialect: "mysql",
+    dialectOptions: { socketPath },
+    logging: process.env.TRACE_SQL ? console.log : false,
+  });
+  const qi = migrationDb.getQueryInterface();
+  try {
+    await qi.createTable("stock_items", {
+      id: { type: DataTypes.INTEGER, primaryKey: true, allowNull: false },
+      name: { type: DataTypes.STRING(50), allowNull: false },
+    });
+    await qi.bulkInsert("stock_items", [
+      { id: 1, name: "one" },
+      { id: 2, name: "two" },
+    ]);
+    await qi.addColumn("stock_items", "qty", {
+      type: DataTypes.INTEGER,
+      allowNull: false,
+      defaultValue: 3,
+    });
+    await qi.addIndex("stock_items", ["name"], {
+      name: "stock_name",
+      unique: true,
+    });
+    const indexes = await qi.showIndex("stock_items");
+    assert(
+      indexes.some(
+        (i) =>
+          i.name === "stock_name" &&
+          i.unique &&
+          i.fields[0].attribute === "name",
+      ),
+    );
+    const columns = await qi.describeTable("stock_items");
+    assert.equal(columns.qty.allowNull, false);
+    await qi.bulkUpdate("stock_items", { qty: 7 }, { id: 2 });
+    const [rows] = await c.query(
+      "SELECT id,name,qty FROM stock_items ORDER BY id",
+    );
+    assert.deepEqual(rows, [
+      { id: 1, name: "one", qty: 3 },
+      { id: 2, name: "two", qty: 7 },
+    ]);
+    await qi.removeIndex("stock_items", "stock_name");
+    await qi.removeColumn("stock_items", "qty");
+    await qi.renameTable("stock_items", "stock_archive");
+    assert.deepEqual(
+      (await c.query("SELECT * FROM stock_archive ORDER BY id"))[0],
+      [
+        { id: 1, name: "one" },
+        { id: 2, name: "two" },
+      ],
+    );
+    await qi.dropTable("stock_archive");
+    out.push("sequelize migration");
+  } catch (e) {
+    console.error(e.sql, e.message);
+    process.exitCode = 1;
+  } finally {
+    await migrationDb.close();
+  }
   await c.end();
   return out;
 }

@@ -1,6 +1,6 @@
-26.7.0 399 live comparisons passed
 9.7.4 399 live comparisons passed
 26.10.0 399 live comparisons passed
+26.7.0 399 live comparisons passed
 9.7.4 84 / 84
 26.10.0 84 / 84
 26.7.0 84 / 84
@@ -8,11 +8,29 @@
 26.7.0 10894 / 10894 scalar values matched
 26.10.0 10894 / 10894 scalar values matched
 26.7.0 106 database checks passed
-9.7.4 106 database checks passed
 26.10.0 106 database checks passed
-9.7.4 19 mysql2 wire comparisons passed
-26.7.0 19 mysql2 wire comparisons passed
-26.10.0 19 mysql2 wire comparisons passed
+9.7.4 106 database checks passed
+9.7.4 phase 31 14 / 14
+9.7.4 phase 32 15 / 15
+9.7.4 phase 33 14 / 14
+9.7.4 phase 34 19 / 19
+9.7.4 phase 35 18 / 18
+9.7.4 phase 36 12 / 12
+26.7.0 phase 31 14 / 14
+26.7.0 phase 32 15 / 15
+26.7.0 phase 33 14 / 14
+26.7.0 phase 34 19 / 19
+26.7.0 phase 35 18 / 18
+26.7.0 phase 36 12 / 12
+26.10.0 phase 31 14 / 14
+26.10.0 phase 32 15 / 15
+26.10.0 phase 33 14 / 14
+26.10.0 phase 34 19 / 19
+26.10.0 phase 35 18 / 18
+26.10.0 phase 36 12 / 12
+9.7.4 26 mysql2 wire comparisons passed
+26.7.0 26 mysql2 wire comparisons passed
+26.10.0 26 mysql2 wire comparisons passed
 9.7.4 diagnostics 17 passed 0 failed
 9.7.4 profile 6 passed 0 failed
 9.7.4 ddl 9 passed 0 failed
@@ -28,9 +46,9 @@
 26.10.0 ddl 9 passed 0 failed
 26.10.0 math 17 passed 0 failed
 26.10.0 fuzz 532 passed 0 failed
-9.7.4 [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ]
-26.7.0 [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ]
-26.10.0 [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ]
+9.7.4 [ 'drizzle', 'typeorm', 'sequelize', 'prisma', 'sequelize migration' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma', 'sequelize migration' ]
+26.7.0 [ 'drizzle', 'typeorm', 'sequelize', 'prisma', 'sequelize migration' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma', 'sequelize migration' ]
+26.10.0 [ 'drizzle', 'typeorm', 'sequelize', 'prisma', 'sequelize migration' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma', 'sequelize migration' ]
 Additional seed 1
 9.7.4 fuzz 526 passed 0 failed
 26.7.0 fuzz 526 passed 0 failed

@@ -63,10 +63,12 @@ pub(crate) fn col(scope: &Scope, e: &Expr) -> Result<usize> {
         Expr::CompoundIdentifier(ids) if ids.len() == 2 => (Some(&ids[0].value), &ids[1].value),
         _ => return Err("expected column".into()),
     };
-    let mut hits = scope
-        .iter()
-        .enumerate()
-        .filter(|(_, (t, n))| owner.is_none_or(|o| o == t) && n.eq_ignore_ascii_case(name));
+    let mut hits = scope.iter().enumerate().filter(|(_, (t, n))| {
+        owner.map_or_else(
+            || !t.starts_with('\0'),
+            |o| o == t.strip_prefix('\0').unwrap_or(t),
+        ) && n.eq_ignore_ascii_case(name)
+    });
     let (i, _) = hits
         .next()
         .ok_or_else(|| format!("1054 42S22 Unknown column '{e}' in 'field list'"))?;
@@ -96,6 +98,23 @@ impl Term {
             return c;
         }
         Ok(match e {
+            Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("values") => {
+                let FunctionArguments::List(list) = &f.args else {
+                    return Err("expected VALUES(column)".into());
+                };
+                let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(id)))] =
+                    list.args.as_slice()
+                else {
+                    return Err("expected VALUES(column)".into());
+                };
+                let field = s
+                    .iter()
+                    .position(|(owner, n)| {
+                        owner.starts_with('\0') && n.eq_ignore_ascii_case(&id.value)
+                    })
+                    .ok_or("1054 42S22 Unknown incoming column")?;
+                Field(field)
+            }
             Expr::Case {
                 operand: None,
                 conditions,
@@ -285,11 +304,15 @@ impl Term {
                 expr,
                 pattern,
                 negated,
-                escape_char: None,
+                escape_char,
                 any: false,
             } => Func(
                 if *negated { "NOT LIKE" } else { "LIKE" }.into(),
-                vec![Self::bind(expr, s, args)?, Self::bind(pattern, s, args)?],
+                vec![
+                    Self::bind(expr, s, args)?,
+                    Self::bind(pattern, s, args)?,
+                    Const(Text(escape_char.clone().unwrap_or_else(|| "\\".into()))),
+                ],
             ),
             Expr::Substring {
                 expr,
@@ -480,10 +503,18 @@ impl Term {
                 }
 
                 if name == "LIKE" || name == "NOT LIKE" {
+                    let Text(escape) = args[2].eval(row)? else {
+                        return Err("expected escape character".into());
+                    };
+                    require(
+                        escape.chars().count() <= 1,
+                        "1210 HY000 Incorrect arguments to ESCAPE",
+                    )?;
                     return collation::like(
                         args[0].eval(row)?,
                         args[1].eval(row)?,
                         name == "NOT LIKE",
+                        escape.chars().next(),
                     );
                 }
                 if name == "IF" {

@@ -21,6 +21,7 @@ struct Client {
     db: Database,
     types: HashMap<u32, Vec<u16>>,
     ready: bool,
+    found_rows: bool,
 }
 impl Client {
     fn status(&self) -> u16 {
@@ -34,7 +35,11 @@ impl Client {
         let mut input = Reader(data);
         if !self.ready {
             let flags = input.number(4)?;
-            input.take(28)?;
+            input.take(4)?;
+            let charset = input.number(1)? as u8;
+            input.take(23)?;
+            self.db.configure_client(flags & 2 != 0, charset);
+            self.found_rows = flags & 2 != 0;
             input.string0()?;
             let size = input.number(1)? as usize;
             if size != 0 && !(size == 1 && input.number(1)? == 0) {
@@ -48,7 +53,7 @@ impl Client {
             return Ok(vec![ok(0, 0, self.status())]);
         }
         let cmd = input.number(1)?;
-        let result = match cmd {
+        let mut result = match cmd {
             2 => {
                 self.use_schema(input.text()?)?;
                 json!({})
@@ -119,6 +124,9 @@ impl Client {
             }
             _ => return Err("1047 08S01 Unknown command".into()),
         };
+        if !self.found_rows && result.get("changedRows").is_some() {
+            result["affectedRows"] = result["changedRows"].clone();
+        }
         encode(result, cmd == 23, self.status(), self.db.warning_count())
     }
     fn use_schema(&mut self, n: &str) -> Result<()> {
@@ -235,6 +243,7 @@ fn main() -> io::Result<()> {
                         db,
                         types: HashMap::new(),
                         ready: false,
+                        found_rows: false,
                     },
                 );
             }

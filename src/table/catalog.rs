@@ -493,6 +493,57 @@ fn record(names: &[&str], values: Vec<Value>, arrays: bool) -> Value {
     }
 }
 impl Table {
+    pub(crate) fn show_indexes(&self, table: &str, arrays: bool) -> Value {
+        let columns = [
+            "Table",
+            "Non_unique",
+            "Key_name",
+            "Seq_in_index",
+            "Column_name",
+            "Collation",
+            "Cardinality",
+            "Sub_part",
+            "Packed",
+            "Null",
+            "Index_type",
+            "Comment",
+            "Index_comment",
+            "Visible",
+            "Expression",
+        ];
+        let mut rows = Vec::new();
+        let mut indexes: Vec<_> = self.indexes.iter().collect();
+        indexes.sort_by_key(|(name, idx)| (name.as_str() != "primary", !idx.unique));
+        for (name, idx) in indexes {
+            let label = if name == "primary" { "PRIMARY" } else { name };
+            let spatial = self.spatial_keys.contains(name);
+            for (i, &field) in idx.fields.iter().enumerate() {
+                let c = &self.columns[field];
+                rows.push(record(
+                    &columns,
+                    vec![
+                        json!(table),
+                        json!(u8::from(!idx.unique)),
+                        json!(label),
+                        json!(i + 1),
+                        json!(c.name),
+                        json!("A"),
+                        json!(idx.entries.size()),
+                        json!(idx.prefixes[i]),
+                        Value::Null,
+                        json!(if c.required { "" } else { "YES" }),
+                        json!(if spatial { "SPATIAL" } else { "BTREE" }),
+                        json!(""),
+                        json!(""),
+                        json!("YES"),
+                        Value::Null,
+                    ],
+                    arrays,
+                ));
+            }
+        }
+        json!({"columns":columns,"rows":rows})
+    }
     fn key_flag(&self, i: usize) -> &'static str {
         if self
             .indexes
@@ -531,27 +582,55 @@ impl Table {
             v => Text(v.to_string()),
         }
     }
-    pub(crate) fn describe(&self, arrays: bool) -> Value {
+    pub(crate) fn describe(&self, arrays: bool, full: bool) -> Value {
+        let mut columns = vec!["Field", "Type", "Null", "Key", "Default", "Extra"];
+        if full {
+            columns.insert(2, "Collation");
+            columns.extend(["Privileges", "Comment"]);
+        }
         let rows: Vec<_> = self
             .columns
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                record(
-                    &["Field", "Type", "Null", "Key", "Default", "Extra"],
-                    vec![
-                        json!(c.name),
-                        json!(c.kind.to_string().to_ascii_lowercase()),
-                        json!(if c.required { "NO" } else { "YES" }),
-                        json!(self.key_flag(i)),
-                        self.column_default(i).json(),
-                        json!(self.extra(i)),
-                    ],
-                    arrays,
-                )
+                let mut values = vec![
+                    json!(c.name),
+                    json!(c.kind.to_string().to_ascii_lowercase()),
+                    json!(if c.required { "NO" } else { "YES" }),
+                    json!(self.key_flag(i)),
+                    self.column_default(i).json(),
+                    json!(self.extra(i)),
+                ];
+                if full {
+                    values.insert(
+                        2,
+                        match c.kind {
+                            DataType::Char(_)
+                            | DataType::Varchar(_)
+                            | DataType::Text
+                            | DataType::Enum(..)
+                            | DataType::Set(..) => json!(c.collation),
+                            _ => Value::Null,
+                        },
+                    );
+                    let comment = self.ddl().columns[i]
+                        .options
+                        .iter()
+                        .find_map(|o| match &o.option {
+                            ColumnOption::Comment(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("");
+                    values.extend([json!("select,insert,update,references"), json!(comment)]);
+                }
+                record(&columns, values, arrays)
             })
             .collect();
-        json!({"rows":rows})
+        if full {
+            json!({"columns":columns,"rows":rows})
+        } else {
+            json!({"rows":rows})
+        }
     }
 }
 impl Database {
@@ -579,13 +658,19 @@ impl Database {
             | "character_set_client"
             | "character_set_connection"
             | "character_set_results" => Text("utf8mb4".into()),
-            "collation_server" | "collation_connection" => Text("utf8mb4_0900_ai_ci".into()),
+            "collation_connection" => Text(
+                self.connection_collation
+                    .unwrap_or(collation::DEFAULT)
+                    .into(),
+            ),
+            "collation_server" => Text("utf8mb4_0900_ai_ci".into()),
             "sql_mode" => Text(
                 self.mode
                     .as_deref()
                     .unwrap_or(diagnostics::DEFAULT_MODE)
                     .into(),
             ),
+            "error_count" => Num(i64::from(self.has_error)),
             "warning_count" => Num(self.warning_count() as i64),
             "version_comment" => Text("MySQL Community Server - GPL".into()),
             "version_compile_machine" => Text("x86_64".into()),

@@ -10,7 +10,7 @@ pub fn write_packet(w: &mut UnixStream, seq: u8, p: &[u8]) -> io::Result<()> {
 }
 pub fn greeting(version: &str, id: u32) -> Vec<u8> {
     // Protocol 4.1, UTF-8, one database, secure connection, plugin auth.
-    let caps = 1u32 | 4 | 8 | 512 | 8192 | 32768 | 524288;
+    let caps = 1u32 | 2 | 4 | 8 | 512 | 8192 | 32768 | 524288;
     let mut p = vec![10];
     p.extend(version.as_bytes());
     p.push(0);

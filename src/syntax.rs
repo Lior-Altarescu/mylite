@@ -241,6 +241,7 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
     let upper = sql.to_ascii_uppercase();
     if ![
         "WARNINGS",
+        "ERRORS",
         "PREPARE",
         "EXECUTE",
         "SET @",
@@ -296,8 +297,38 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
         .into_iter()
         .filter(|part| !part.is_empty())
         .map(|t| {
-            if t.len() == 2 && word(&t[0]) == "SHOW" && word(&t[1]) == "WARNINGS" {
-                return Ok(program::Command::Warnings);
+            if word(&t[0]) == "SHOW" {
+                let (count, tail) = match &t[1..] {
+                    [c, Token::LParen, Token::Mul, Token::RParen, rest @ ..]
+                        if word(c) == "COUNT" =>
+                    {
+                        (true, rest)
+                    }
+                    rest => (false, rest),
+                };
+                if let [kind, opts @ ..] = tail {
+                    if matches!(word(kind).as_str(), "WARNINGS" | "ERRORS") {
+                        let num = |n: &Token| {
+                            n.to_string()
+                                .parse::<usize>()
+                                .map_err(|_| "1064 42000 Invalid LIMIT")
+                        };
+                        let (offset, limit) = match opts {
+                            [] => (0, usize::MAX),
+                            [l, n] if !count && word(l) == "LIMIT" => (0, num(n)?),
+                            [l, m, Token::Comma, n] if !count && word(l) == "LIMIT" => {
+                                (num(m)?, num(n)?)
+                            }
+                            _ => return Err("1064 42000 Invalid diagnostic options".into()),
+                        };
+                        return Ok(program::Command::Warnings(diagnostics::Report {
+                            errors_only: word(kind) == "ERRORS",
+                            count,
+                            offset,
+                            limit,
+                        }));
+                    }
+                }
             }
             if let Some(c) = prepared::parse(t)? {
                 return Ok(program::Command::Control(c));

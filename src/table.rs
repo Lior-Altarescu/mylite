@@ -182,7 +182,7 @@ struct Index {
     entries: Tree<Row, rpds::RedBlackTreeSet<u64>>,
 }
 impl Index {
-    fn change(&mut self, id: u64, row: &Row, add: bool) -> Result<()> {
+    fn key(&self, row: &Row) -> Result<Row> {
         let key: Row = if let Some(expr) = &self.expression {
             vec![expr.eval(row)?]
         } else {
@@ -198,6 +198,10 @@ impl Index {
                 })
                 .collect()
         };
+        Ok(key)
+    }
+    fn change(&mut self, id: u64, row: &Row, add: bool) -> Result<()> {
+        let key = self.key(row)?;
         let mut bucket = self.entries.get(&key).cloned().unwrap_or_default();
         if add {
             require(
@@ -629,6 +633,10 @@ impl Table {
         mut row: Row,
         d: &mut diagnostics::Diagnostics,
     ) -> Result<()> {
+        self.normalize_row(&mut row, d)?;
+        self.store_row(id, row)
+    }
+    fn normalize_row(&mut self, row: &mut Row, d: &mut diagnostics::Diagnostics) -> Result<()> {
         d.row += 1;
         for (i, c) in self.columns.iter().enumerate() {
             if let Some(term) = self.rules.generated.get(&i) {
@@ -666,7 +674,32 @@ impl Table {
                     ));
                 }
             }
-            c.normalize(&mut row[i])?;
+            if let Err(e) = c.normalize(&mut row[i]) {
+                if let Some((min, max)) =
+                    numbers::bounds(&c.kind).filter(|_| e.starts_with("1264 "))
+                {
+                    let msg = format!(
+                        "Out of range value for column '{}' at row {}",
+                        c.name, d.row
+                    );
+                    if !d.relaxed {
+                        return Err(format!("1264 22003 {msg}"));
+                    }
+                    let n = if row[i].big()? < bigdecimal::BigDecimal::from(0) {
+                        min
+                    } else {
+                        max
+                    };
+                    row[i] = if n > i64::MAX as i128 {
+                        Unsigned(n as u64)
+                    } else {
+                        Num(n as i64)
+                    };
+                    d.messages.push((1264, msg));
+                } else {
+                    return Err(e);
+                }
+            }
         }
         if let Some(s) = &self.scheme {
             s.route(&row)?;
@@ -681,28 +714,56 @@ impl Table {
                     .max(n.checked_add(1).ok_or("AUTO_INCREMENT overflow")?);
             }
         }
+        Ok(())
+    }
+    fn store_row(&mut self, id: u64, row: Row) -> Result<()> {
         for idx in self.indexes.values_mut() {
             idx.change(id, &row, true)?;
         }
         self.rows.insert_mut(id, row);
         Ok(())
     }
+    fn conflicts(&self, row: &Row, table: &str) -> Result<Vec<(u64, String)>> {
+        let mut hits = Vec::new();
+        for (name, idx) in self.indexes.iter().filter(|(_, idx)| idx.unique) {
+            let key = idx.key(row)?;
+            if key.contains(&Null) {
+                continue;
+            }
+            if let Some(id) = idx.entries.get(&key).and_then(|set| set.iter().next()) {
+                let key_name = if name == "primary" { "PRIMARY" } else { name };
+                let entry = key
+                    .iter()
+                    .map(functions::string)
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let hit = (
+                    *id,
+                    format!("Duplicate entry '{entry}' for key '{table}.{key_name}'"),
+                );
+                if name == "primary" {
+                    hits.insert(0, hit)
+                } else {
+                    hits.push(hit)
+                }
+            }
+        }
+        Ok(hits)
+    }
     pub fn insert(
         &mut self,
         i: Insert,
+        source: Option<(Vec<String>, Vec<Row>)>,
         args: &mut Args,
         touched: &mut Vec<u64>,
         before: &[(usize, Term)],
         d: &mut diagnostics::Diagnostics,
     ) -> Result<Value> {
         require(
-            !i.ignore
-                && !i.replace_into
-                && i.on.is_none()
-                && i.returning.is_none()
+            i.returning.is_none()
                 && i.partitioned.is_none()
                 && !i.overwrite
-                && i.insert_alias.is_none(),
+                && !(i.on.is_some() && i.replace_into),
             "unsupported INSERT",
         )?;
         let fields = if i.columns.is_empty() {
@@ -720,32 +781,103 @@ impl Table {
                 == fields.len(),
             "duplicate column",
         )?;
-        let q = i.source.ok_or("expected VALUES")?;
-        plain(&q)?;
-        require(q.order_by.is_none(), "unsupported INSERT order")?;
-        let SetExpr::Values(values) = *q.body else {
-            return Err("expected VALUES".into());
-        };
-        require(!values.rows.is_empty(), "empty VALUES")?;
-        let mut first = None;
-        for (position, exprs) in values.rows.iter().enumerate() {
-            if fields.len() != exprs.len() {
-                return Err(format!(
-                    "1136 21S01 Column count doesn't match value count at row {}",
-                    position + 1
-                ));
+        let mismatch = "1136 21S01 Column count doesn't match value count at row 1";
+        let inputs: Vec<Vec<Option<Cell>>> = if let Some((names, rows)) = source {
+            require(names.len() == fields.len(), mismatch)?;
+            rows.into_iter()
+                .map(|r| r.into_iter().map(Some).collect())
+                .collect()
+        } else {
+            let q = i.source.ok_or("expected VALUES")?;
+            plain(&q)?;
+            require(q.order_by.is_none(), "unsupported INSERT order")?;
+            let SetExpr::Values(values) = *q.body else {
+                return Err("expected VALUES".into());
+            };
+            require(!values.rows.is_empty(), "empty VALUES")?;
+            let mut batch = Vec::with_capacity(values.rows.len());
+            for (position, exprs) in values.rows.iter().enumerate() {
+                if fields.len() != exprs.len() {
+                    return Err(format!(
+                        "1136 21S01 Column count doesn't match value count at row {}",
+                        position + 1
+                    ));
+                }
+                batch.push(exprs.iter().map(|e| {
+                    if matches!(e,Expr::Identifier(n) if n.quote_style.is_none()&&n.value.eq_ignore_ascii_case("DEFAULT")){Ok(None)}
+                    else {Term::bind(e,&vec![],args)?.eval(&[]).map(Some)}
+                }).collect::<Result<_>>()?);
             }
+            batch
+        };
+        let table = &table_name(&i.table_name)?.value;
+        let mut edits = vec![];
+        if let Some(action) = i.on {
+            let OnInsert::DuplicateKeyUpdate(assignments) = action else {
+                return Err("unsupported ON CONFLICT".into());
+            };
+            let mut scope = self.scope(table);
+            // Incoming columns occupy the second half of the row and need a qualifier.
+            // NUL cannot occur in a SQL identifier.
+            let alias = if let Some(alias) = &i.insert_alias {
+                let name = &single(&alias.row_alias)?.value;
+                require(name != table, "1066 42000 Not unique table/alias")?;
+                name.as_str()
+            } else {
+                ""
+            };
+            let mut incoming = self.scope(&format!("\0{alias}"));
+            if let Some(names) = i
+                .insert_alias
+                .as_ref()
+                .and_then(|a| a.col_aliases.as_ref())
+                .filter(|names| !names.is_empty())
+            {
+                require(
+                    names.len() == fields.len(),
+                    "1353 HY000 Column count mismatch",
+                )?;
+                for (&j, name) in fields.iter().zip(names) {
+                    incoming[j].1 = name.value.clone();
+                }
+            }
+            scope.extend(incoming);
+            for a in assignments {
+                let AssignmentTarget::ColumnName(target) = a.target else {
+                    return Err("expected column".into());
+                };
+                let j = col(&scope, &Expr::Identifier(single(&target)?.clone()))?;
+                require(
+                    !self.rules.generated.contains_key(&j),
+                    "generated column is read-only",
+                )?;
+                let term = Term::bind(&a.value, &scope, args)?;
+                if alias.is_empty() && (self.columns.len()..scope.len()).any(|k| term.references(k))
+                {
+                    d.messages.push((1287,"'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead".into()));
+                }
+                edits.push((j, term));
+            }
+        }
+        if inputs.is_empty() {
+            return Ok(json!({"affectedRows":0,"insertId":0}));
+        }
+        let mut count = 0;
+        d.relaxed |= i.ignore;
+
+        let mut last = 0;
+        let mut first = None;
+        for input in inputs {
             let mut row: Row = self.columns.iter().map(|c| c.default.clone()).collect();
             let mut supplied = vec![false; self.columns.len()];
-            for (&j, e) in fields.iter().zip(exprs) {
-                if !matches!(e,Expr::Identifier(n) if n.quote_style.is_none()&&n.value.eq_ignore_ascii_case("DEFAULT"))
-                {
+            for (&j, cell) in fields.iter().zip(input) {
+                if let Some(value) = cell {
                     require(
                         !self.rules.generated.contains_key(&j),
                         "generated column is read-only",
                     )?;
+                    row[j] = value;
                     supplied[j] = true;
-                    row[j] = Term::bind(e, &vec![], args)?.eval(&[])?;
                 }
             }
             for (j, c) in self.columns.iter().enumerate() {
@@ -754,9 +886,10 @@ impl Table {
                     "1364 HY000 Field does not have a default value",
                 )?;
             }
+            let mut generated = None;
             if let Some(j) = self.auto {
-                if matches!(row[j], Null | Num(0)) {
-                    first.get_or_insert(self.next);
+                if row[j] == Null || (!d.preserve_zero && row[j] == Num(0)) {
+                    generated = Some(self.next);
                     row[j] = Num(self.next);
                 }
             }
@@ -768,18 +901,72 @@ impl Table {
             for (i, e) in before {
                 row[*i] = e.eval(&row)?;
             }
+            self.normalize_row(&mut row, d)?;
+            if i.ignore || i.replace_into || !edits.is_empty() {
+                let hits = self.conflicts(&row, table)?;
+                if let Some(&(id, ref message)) = hits.first() {
+                    if !edits.is_empty() {
+                        let mut updated =
+                            self.rows.get(&id).ok_or("missing duplicate row")?.clone();
+                        updated.extend(row);
+                        for (j, term) in &edits {
+                            updated[*j] = term.eval(&updated)?;
+                        }
+                        updated.truncate(self.columns.len());
+                        d.row -= 1;
+                        self.normalize_row(&mut updated, d)?;
+                        let prior = self.rows.get(&id).unwrap();
+                        if updated.iter().zip(prior).any(|(a, b)| a.raw() != b.raw()) {
+                            if i.ignore {
+                                if let Some((_, message)) = self
+                                    .conflicts(&updated, table)?
+                                    .into_iter()
+                                    .find(|(hit, _)| *hit != id)
+                                {
+                                    d.messages.push((1062, message));
+                                    continue;
+                                }
+                            }
+                            if let Some(j) = self.auto {
+                                if let Num(n) = updated[j] {
+                                    last = n
+                                }
+                            }
+                            self.remove_row(id)?;
+                            self.store_row(id, updated)?;
+                            count += 2;
+                        } else if d.found_rows {
+                            count += 1;
+                        }
+                        touched.push(id);
+                        continue;
+                    }
+                    if i.ignore {
+                        d.messages.push((1062, message.clone()));
+                        continue;
+                    }
+                    for (id, _) in hits {
+                        if self.rows.contains_key(&id) {
+                            self.remove_row(id)?;
+                            touched.push(id);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            first = first.or(generated);
+            if let Some(j) = self.auto {
+                if let Num(n) = row[j] {
+                    last = n
+                }
+            }
             self.serial += 1;
-            self.put_checked(self.serial, row, d)?;
+            self.store_row(self.serial, row)?;
             touched.push(self.serial);
+            count += 1;
         }
-        let id = first.unwrap_or_else(|| {
-            self.auto
-                .map_or(0, |j| match self.rows.get(&self.serial).unwrap()[j] {
-                    Num(n) => n,
-                    _ => 0,
-                })
-        });
-        Ok(json!({"affectedRows":values.rows.len(),"insertId":id}))
+        let id = first.unwrap_or(last);
+        Ok(json!({"affectedRows":count,"insertId":id}))
     }
     pub fn modify(
         &mut self,

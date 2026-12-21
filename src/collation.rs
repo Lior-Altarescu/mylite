@@ -2,6 +2,27 @@ use super::*;
 use std::cmp::Ordering;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use Cell::*;
+pub(super) const DEFAULT: &str = "utf8mb4_0900_ai_ci";
+thread_local! {
+    static CONNECTION:std::cell::Cell<&'static str>=const {std::cell::Cell::new(DEFAULT)};
+}
+pub(super) fn begin_statement(mode: Option<&'static str>) {
+    CONNECTION.set(mode.unwrap_or(DEFAULT));
+}
+pub(super) fn resolve(name: &str) -> Result<&'static str> {
+    [
+        DEFAULT,
+        "utf8mb4_unicode_ci",
+        "utf8mb4_bin",
+        "utf8mb4_0900_bin",
+        "utf8mb4_0900_as_ci",
+        "utf8mb4_0900_as_cs",
+        "utf8mb4_general_ci",
+    ]
+    .into_iter()
+    .find(|m| m.eq_ignore_ascii_case(name))
+    .ok_or_else(|| format!("1273 HY000 Unknown collation: '{name}'"))
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Label {
@@ -41,6 +62,9 @@ fn fold(s: &str, mode: &str, pad: bool) -> String {
     } else {
         s
     };
+    if mode.ends_with("_as_cs") {
+        return s.nfc().collect();
+    }
     if !mode.ends_with("_ci") {
         return s.into();
     }
@@ -48,12 +72,22 @@ fn fold(s: &str, mode: &str, pad: bool) -> String {
     if mode.contains("_as_") {
         lower.nfc().collect()
     } else {
-        lower
+        let base = lower
             .nfd()
             .filter(|&c| !is_combining_mark(c))
             .collect::<String>()
-            .replace('ß', "ss")
-            .replace('ς', "σ")
+            .replace('ς', "σ");
+        if mode == "utf8mb4_general_ci" {
+            return base.replace('ß', "s");
+        }
+        let base = base.replace('ß', "ss").replace('œ', "oe");
+        if !mode.contains("0900") {
+            return base;
+        }
+        base.replace('æ', "ae")
+            .replace('ø', "o")
+            .replace('ł', "l")
+            .replace('đ', "d")
     }
 }
 impl Cell {
@@ -77,6 +111,10 @@ impl Cell {
 }
 pub(super) fn pair(a: Cell, b: Cell) -> (Cell, Cell) {
     match (&a, &b) {
+        (Text(_), Text(_)) => {
+            let mode = CONNECTION.get();
+            (a.with_mode(mode), b.with_mode(mode))
+        }
         (Collated(v), Text(_)) => {
             let b = b.with_mode(&v.collation);
             (a, b)
@@ -85,36 +123,38 @@ pub(super) fn pair(a: Cell, b: Cell) -> (Cell, Cell) {
         _ => (a, b),
     }
 }
-pub(super) fn like(a: Cell, b: Cell, negate: bool) -> Result<Cell> {
+pub(super) fn like(a: Cell, b: Cell, negate: bool, escape: Option<char>) -> Result<Cell> {
     if a == Null || b == Null {
         return Ok(Null);
     }
-    let mode = match &a {
-        Collated(v) => &v.collation,
-        _ => "utf8mb4_0900_ai_ci",
+    let mode = match (&a, &b) {
+        (Collated(v), _) | (_, Collated(v)) => &v.collation,
+        _ => CONNECTION.get(),
     };
     let (Text(s), Text(p)) = (a.raw(), b.raw()) else {
         return Err("LIKE requires text".into());
     };
-    let chars: Vec<_> = fold(&s, mode, false).chars().collect();
+    // LIKE advances one original character per literal or underscore, even
+    // when a collation expands a character to several comparison weights.
+    let chars: Vec<_> = s
+        .chars()
+        .map(|c| fold(&c.to_string(), mode, false))
+        .collect();
     let mut dp = vec![false; chars.len() + 1];
     dp[0] = true;
-    let pattern = fold(&p, mode, false);
-    let mut iter = pattern.chars();
+    let mut iter = p.chars();
     while let Some(c) = iter.next() {
-        if c == '%' {
+        let escaped = Some(c) == escape;
+        if c == '%' && !escaped {
             for i in 1..dp.len() {
                 dp[i] |= dp[i - 1];
             }
             continue;
         }
-        let literal = if c == '\\' {
-            iter.next().unwrap_or(c)
-        } else {
-            c
-        };
+        let literal = if escaped { iter.next().unwrap_or(c) } else { c };
+        let weight = fold(&literal.to_string(), mode, false);
         for i in (1..dp.len()).rev() {
-            dp[i] = dp[i - 1] && (c == '_' || chars[i - 1] == literal)
+            dp[i] = dp[i - 1] && ((c == '_' && !escaped) || chars[i - 1] == weight)
         }
         dp[0] = false;
     }

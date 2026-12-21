@@ -352,7 +352,7 @@ class Database {
 }
 module.exports.Database = Database;
 
-module.exports.__wbg_now_ff5f396031abad3b = function() {
+module.exports.__wbg_now_a01843b4371160c9 = function() {
     const ret = Date.now();
     return ret;
 };
