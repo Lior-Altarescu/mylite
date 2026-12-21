@@ -16,7 +16,27 @@ pub(super) struct Cache {
     names: Tree<String, u32>,
     vars: Tree<String, Value>,
 }
+pub(super) fn user_name(e: &Expr) -> Option<String> {
+    if let Expr::Identifier(id) = e {
+        if id.quote_style.is_none() && id.value.starts_with('@') && !id.value.starts_with("@@") {
+            return Some(id.value.to_ascii_lowercase());
+        }
+    }
+    None
+}
 impl Cache {
+    pub(super) fn user_value(&self, name: &str) -> Result<Cell> {
+        let parameter = Expr::Value(Literal::Placeholder("?".into()));
+        Term::bind(
+            &parameter,
+            &vec![],
+            &mut std::slice::from_ref(self.vars.get(name).unwrap_or(&Value::Null)).iter(),
+        )?
+        .eval(&[])
+    }
+    pub(super) fn set_user_value(&mut self, name: String, v: Value) {
+        self.vars.insert_mut(name, v);
+    }
     pub(super) fn reset(&mut self) {
         *self = Self {
             next: self.next,

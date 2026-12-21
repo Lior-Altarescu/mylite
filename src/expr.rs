@@ -262,10 +262,17 @@ impl Term {
                 let terms = list
                     .args
                     .iter()
-                    .map(|arg| {
+                    .enumerate()
+                    .map(|(index, arg)| {
                         let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = arg else {
                             return Err("expected expression".into());
                         };
+                        if index == 0 && matches!(name.as_str(), "TIMESTAMPDIFF" | "TIMESTAMPADD") {
+                            let Expr::Identifier(unit) = x else {
+                                return Err("1064 42000 Expected interval unit".into());
+                            };
+                            return Ok(Const(Text(unit.value.to_ascii_uppercase())));
+                        }
                         Self::bind(x, s, args)
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -547,7 +554,7 @@ impl Term {
                         name,
                         &args
                             .iter()
-                            .map(|a| a.eval(row))
+                            .map(|a| a.eval(row).map(|v| v.raw()))
                             .collect::<Result<Vec<_>>>()?,
                     );
                 }

@@ -653,7 +653,8 @@ impl Database {
                 }
                 .into(),
             ),
-            "autocommit" | "foreign_key_checks" | "unique_checks" => Num(1),
+            "autocommit" => Num(i64::from(self.autocommit())),
+            "foreign_key_checks" | "unique_checks" => Num(1),
             "character_set_server"
             | "character_set_client"
             | "character_set_connection"

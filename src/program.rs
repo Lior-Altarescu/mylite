@@ -1,4 +1,5 @@
 use super::*;
+mod procedure;
 use sqlparser::tokenizer::Token;
 use syntax::{ident, word};
 
@@ -15,9 +16,15 @@ pub(crate) enum Command {
 }
 #[derive(Clone)]
 pub(crate) struct Program {
-    body: Vec<(Statement, usize)>,
-    params: Vec<String>,
-    bindings: Vec<usize>,
+    steps: Vec<procedure::Step>,
+    modes: Vec<Mode>,
+    slots: usize,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    In,
+    Out,
+    InOut,
 }
 pub(crate) fn parse(tokens: &[Token]) -> Result<Option<Command>> {
     let [action, kind, rest @ ..] = tokens else {
@@ -46,6 +53,7 @@ pub(crate) fn parse(tokens: &[Token]) -> Result<Option<Command>> {
         return Err("expected routine name".into());
     };
     let mut params = vec![];
+    let mut modes = vec![];
     if trigger {
         return trigger_definition(n, tail).map(Some);
     }
@@ -56,11 +64,13 @@ pub(crate) fn parse(tokens: &[Token]) -> Result<Option<Command>> {
     let end = syntax::closing(tail, 0)?;
     if end > 1 {
         for p in tail[1..end].split(|t| *t == Token::Comma) {
-            let p = if p.first().is_some_and(|t| word(t) == "IN") {
-                &p[1..]
-            } else {
-                p
+            let (mode, p) = match p {
+                [m, tail @ ..] if word(m) == "IN" => (Mode::In, tail),
+                [m, tail @ ..] if !function && word(m) == "OUT" => (Mode::Out, tail),
+                [m, tail @ ..] if !function && word(m) == "INOUT" => (Mode::InOut, tail),
+                _ => (Mode::In, p),
             };
+            modes.push(mode);
             let [name, ty] = p else {
                 return Err("expected IN name INT".into());
             };
@@ -73,9 +83,9 @@ pub(crate) fn parse(tokens: &[Token]) -> Result<Option<Command>> {
             params.push(name);
         }
     }
-    let mut body = tail[end + 1..].to_vec();
+    let body = &tail[end + 1..];
     if function {
-        let [returns, ty, rest @ ..] = body.as_slice() else {
+        let [returns, ty, rest @ ..] = body else {
             return Err("expected RETURNS INT".into());
         };
         require(
@@ -104,60 +114,9 @@ pub(crate) fn parse(tokens: &[Token]) -> Result<Option<Command>> {
             Term::bind(&e, &scope, &mut [].iter())?,
         )));
     }
-    let mut bindings = vec![];
-    for token in &mut body {
-        require(
-            !matches!(token, Token::Placeholder(_)),
-            "routine placeholders unsupported",
-        )?;
-        if let Some(i) = params
-            .iter()
-            .position(|n| word(token).eq_ignore_ascii_case(n))
-        {
-            bindings.push(i);
-            *token = Token::Placeholder("?".into());
-        }
-    }
-    let compound = body.first().is_some_and(|t| word(t) == "BEGIN")
-        && body.last().is_some_and(|t| word(t) == "END");
-    if compound {
-        body.remove(0);
-        body.pop();
-    }
-    let counts: Vec<_> = body
-        .split(|t| *t == Token::SemiColon)
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            p.iter()
-                .filter(|t| matches!(t, Token::Placeholder(_)))
-                .count()
-        })
-        .collect();
-    let parsed = Parser::new(&MySqlDialect {})
-        .with_tokens(body)
-        .parse_statements()
-        .map_err(|e| e.to_string())?;
-    require(
-        !parsed.is_empty()
-            && parsed.len() == counts.len()
-            && parsed.iter().all(|s| {
-                matches!(
-                    s,
-                    Statement::Update { .. }
-                        | Statement::Insert(_)
-                        | Statement::Delete(_)
-                        | Statement::Query(_)
-                )
-            }),
-        "expected routine statements",
-    )?;
     Ok(Some(Command::Define(
         ident(n)?,
-        Program {
-            body: parsed.into_iter().zip(counts).collect(),
-            params,
-            bindings,
-        },
+        procedure::compile(body, params, modes)?,
     )))
 }
 impl Database {
@@ -234,36 +193,44 @@ impl Database {
         let p = self
             .procedures
             .get(&name)
+            .cloned()
             .ok_or("1305 42000 PROCEDURE does not exist")?;
         let FunctionArguments::List(list) = f.args else {
             return Err("expected CALL arguments".into());
         };
         require(
-            list.args.len() == p.params.len(),
+            list.args.len() == p.modes.len(),
             "1318 42000 incorrect number of arguments",
         )?;
         let mut values = vec![];
-        for arg in list.args {
+        let mut outputs = vec![];
+        for (i, arg) in list.args.into_iter().enumerate() {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
                 return Err("expected input value".into());
             };
-            let v = Term::bind(&e, &vec![], args)?.eval(&[])?;
+            let var = prepared::user_name(&e);
+            if p.modes[i] != Mode::In {
+                let dest = var
+                    .as_ref()
+                    .ok_or("1414 42000 OUT or INOUT argument is not a variable")?;
+                outputs.push((i, dest.clone()));
+            }
+            let v = if p.modes[i] == Mode::Out {
+                Cell::Null
+            } else if let Some(key) = var {
+                self.cache.user_value(&key)?
+            } else {
+                Term::bind(&e, &vec![], args)?.eval(&[])?
+            };
             require(
                 matches!(v, Cell::Num(_) | Cell::Null),
                 "expected integer input",
             )?;
-            values.push(internal_value(&v));
+            values.push(v);
         }
-        let params: Vec<_> = p.bindings.iter().map(|&i| values[i].clone()).collect();
-        let mut cursor = 0;
-        let mut result = Value::Null;
-        for (stmt, len) in p.body.clone() {
-            result = self.statement(
-                (stmt, Default::default()),
-                &params[cursor..cursor + len],
-                arrays,
-            )?;
-            cursor += len;
+        let result = p.run(self, &mut values, arrays)?;
+        for (i, name) in outputs {
+            self.cache.set_user_value(name, internal_value(&values[i]));
         }
         Ok(result)
     }

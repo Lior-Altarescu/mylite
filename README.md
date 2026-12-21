@@ -1,25 +1,32 @@
+![MyLite — a five-pen fixture branches into independent tests with three and five pens](docs/assets/overview.svg)
+
+[![Release candidate](https://img.shields.io/badge/release-0.1.0--rc.3-2563eb)](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3)
+[![Rust](https://img.shields.io/badge/engine-Rust-b45309)](Cargo.toml)
+[![MySQL comparisons](https://img.shields.io/badge/MySQL-9.7%20%7C%2026.7%20%7C%2026.10-087e77)](COMPATIBILITY.md#phases-3742)
+[![License](https://img.shields.io/badge/license-MIT-854dcb)](LICENSE)
+
 # MyLite
 
-**Load your MySQL test data once. Give each test an isolated copy.**
+Load a MySQL test fixture once. Give every test an independent copy with `fork()`, or open two sessions against the same data to test transaction visibility and row locks.
 
-MyLite is an in-memory database written in Rust. It runs inside Node.js or a browser through WebAssembly. Applications that use a MySQL driver can connect to a local Rust process over a Unix socket. All three entry points use the same SQL engine. No Docker or MySQL installation is required to run it.
+MyLite is a Rust database for automated tests. The same engine runs inside Node.js and browsers through WebAssembly, or behind a private Unix socket for MySQL clients. No Docker, MySQL installation or runtime npm dependencies are required for the embedded API.
 
-[Download v0.1.0-rc.2](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2) · [User guide](GUIDE.md) · [Supported SQL](GUIDE.md#supported-sql) · [Compatibility results](COMPATIBILITY.md)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylite/releases)
 
-> **Release candidate for automated tests.** MyLite implements a subset of MySQL. Keep real MySQL in your test suite for migrations, locking, and version-specific behavior your application depends on.
+> **Release candidate.** MyLite implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
 
-## Run your first test
+## Quick start
 
-Download the JavaScript package and SHA256SUMS from the [release page](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2), or use the commands below on Linux. Installing the local file works with npm configurations that block remote tarballs. The package includes the compiled engine and has no runtime npm dependencies.
+Download the JavaScript package and checksums from [GitHub Releases](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3), or run these commands on Linux.
 
 ```sh
-release=https://github.com/Lior-Altarescu/mylite/releases/download/v0.1.0-rc.2
-curl -fsSLO "$release/mylite-0.1.0-rc.2.tgz"
+release=https://github.com/Lior-Altarescu/mylite/releases/download/v0.1.0-rc.3
+curl -fsSLO "$release/mylite-0.1.0-rc.3.tgz"
 curl -fsSLO "$release/SHA256SUMS"
-sha256sum -c SHA256SUMS --ignore-missing && npm install ./mylite-0.1.0-rc.2.tgz
+sha256sum -c SHA256SUMS --ignore-missing && npm install ./mylite-0.1.0-rc.3.tgz
 ```
 
-Save this as `stock.test.mjs` and run `node --test stock.test.mjs`.
+Save the following as `stock.test.mjs` and run `node --test stock.test.mjs`.
 
 ```js
 import { test, after } from 'node:test';
@@ -33,18 +40,52 @@ seed.exec(`
 `);
 after(() => seed.close());
 
-test('selling two pens leaves three in stock', (t) => {
-  const db = seed.fork();
-  t.after(() => db.close());
+const quantity = db =>
+  db.query('SELECT qty FROM stock WHERE sku = ?', ['pen']).rows[0].qty;
 
-  db.query('UPDATE stock SET qty = qty - ? WHERE sku = ?', [2, 'pen']);
-  const read = 'SELECT qty FROM stock WHERE sku = ?';
-  assert.equal(db.query(read, ['pen']).rows[0].qty, 3);
-  assert.equal(seed.query(read, ['pen']).rows[0].qty, 5);
+test('selling two pens changes only the first fork', t => {
+  const a = seed.fork();
+  const b = seed.fork();
+  t.after(() => { a.close(); b.close(); });
+
+  a.query('UPDATE stock SET qty = qty - ? WHERE sku = ?', [2, 'pen']);
+  assert.deepEqual([quantity(a), quantity(b), quantity(seed)], [3, 5, 5]);
 });
 ```
 
-Use `fork()` for independent fixtures. Use `session()` when two connections should see each other’s committed changes. A transaction belongs to one session. Close each handle when its test ends.
+## What can another session see?
+
+Append this test to the same file. Both connections share committed state. With autocommit disabled, the writer sees its own update while the reader still sees five pens.
+
+```js
+test('a rolled-back sale never becomes visible to another session', t => {
+  const writer = seed.fork();
+  const reader = writer.session();
+  t.after(() => { reader.close(); writer.close(); });
+
+  writer.query('SET autocommit = 0');
+  writer.query("UPDATE stock SET qty = qty - 2 WHERE sku = 'pen'");
+  assert.deepEqual([quantity(writer), quantity(reader)], [3, 5]);
+
+  writer.query('ROLLBACK');
+  assert.deepEqual([quantity(writer), quantity(reader)], [5, 5]);
+});
+```
+
+## How it works
+
+| Engineering decision | What it buys | Trade-off |
+| --- | --- | --- |
+| [Persistent row and index trees](src/table.rs) | A fork shares existing nodes. A write copies the paths it changes. | Long-lived forks retain older nodes. |
+| [Statement execution on a draft](src/lib.rs) | A failed multi-row insert leaves the previous rows and indexes intact. | Cross-table constraint checks can add work to a write. |
+| [Transaction snapshots and savepoints](src/transaction.rs) | Rollback restores earlier tree roots. Disjoint writes can merge at commit. | Snapshot timing and conflict handling differ from InnoDB. |
+| [Compiled procedure steps](src/program/procedure.rs) | Each call gets fresh local values. Conditional branches and loops reuse parsed expressions. | Integer parameters and a 100,000-step limit bound the current implementation. |
+| [One engine owner for socket clients](wire/src/main.rs) | Separate client connections can contend for row locks. The server detects two-writer deadlocks. | SQL execution is serialized. This design targets deterministic tests. |
+
+### A bug the comparison tests caught
+
+A procedure selected a row into a local variable, then assigned its value to an output parameter. The first implementation returned the correct output but reported zero affected rows. All three reference servers reported one. Local assignments now preserve the preceding statement’s row count. The [phase 41 regression](changes-live.mjs) checks both the count and the output. [Try a procedure with an output parameter](GUIDE.md#calling-an-integer-procedure).
+
 
 ## Choose an entry point
 
@@ -57,41 +98,52 @@ Use `fork()` for independent fixtures. Use `session()` when two connections shou
 
 The default profile is `26.10`. You can also select `26.7` or `9.7`. The profiles share a SQL implementation and differ in selected version-specific behavior.
 
-## What changed in rc.2
-
-The engine now handles copying query results into tables, ignoring duplicates, replacing rows and updating on key conflicts. For example, this statement adds two units to an existing product or creates a new product with two units.
-
-```js
-seed.query(`
-  INSERT INTO stock (sku, qty) VALUES (?, ?) AS incoming
-  ON DUPLICATE KEY UPDATE qty = qty + incoming.qty
-`, ['pen', 2]);
-```
-
-The release also adds [error and warning inspection](GUIDE.md#writing-rows-and-handling-conflicts), connection collation settings, explicit LIKE escapes, and index and column metadata used by Sequelize migrations.
-
 ## Performance
 
-A fork shares the original database’s persistent trees. Writes copy the parts that change. On one Linux x86-64 host running Node.js 26.3.1, the rc.2 WebAssembly build measured the following times per operation.
+How much does it cost to branch a populated database and write one row?
 
 | Rows in the original table | Create a fork | First insert into a fork |
 | ---: | ---: | ---: |
-| 0 | 0.686 µs | 29.160 µs |
-| 1,000 | 0.479 µs | 25.387 µs |
-| 100,000 | 0.400 µs | 22.712 µs |
+| 0 | 1.276 µs | 50.163 µs |
+| 1,000 | 0.837 µs | 46.761 µs |
+| 100,000 | 0.835 µs | 46.521 µs |
 
-Run `node bench.mjs` in the checkout to reproduce the [benchmark](bench.mjs). Each value is the median of 11 batch averages of 500 operations. Timing includes JavaScript binding overhead and excludes seeding and cleanup. Smaller tables ran first, so warmup can affect the results. These measurements cover branching and the first write only.
+Run `node bench.mjs` from the checkout. The [benchmark](bench.mjs) measures 11 batches of 500 operations per table size, including the JavaScript binding. It excludes initialization, seeding and cleanup. The table shows the median of three run medians for rc.3 on Node.js 26.3.1, Linux x86-64. Smaller tables run first, so warmup affects the comparison.
 
-## How much MySQL behavior is covered?
+The [raw timings](docs/benchmarks.md) include the previous release on the same host. Host load varied. These measurements describe fixture isolation and the first write only.
 
-We compared rc.2 with standalone MySQL **9.7.4, 26.7.0 and 26.10.0**. All 92 new SQL comparisons and 26 mysql2 protocol checks passed on each version. Drizzle, TypeORM, Sequelize and Prisma completed basic CRUD. Sequelize also migrated a populated table, inspected its indexes and columns, and reversed the changes.
+## Compatibility
 
-[Read the full results and remaining gaps](COMPATIBILITY.md#phases-3136). Coverage is incomplete for stored programs, multi-schema queries, collations, time zones, concurrent locking and ORM migrations. Data lives in memory and disappears when the database is discarded.
+The [differential suite](standalone.sh) runs statements against MyLite and fresh standalone MySQL installations over private Unix sockets. It checks rows, affected counts, selected error numbers and SQLSTATE values. The same cases run on each server.
+
+| Checks in rc.3 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
+| --- | ---: | ---: | ---: |
+| New SQL cases across phases 37–42 | 85/85 | 85/85 | 85/85 |
+| mysql2 protocol and session checks | 47/47 | 47/47 | 47/47 |
+| Generated statements across four seeds | 2,116/2,116 | 2,116/2,116 | 2,116/2,116 |
+| Scalar values | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 |
+
+The [client suite](integration/orm.mjs) exercises CRUD with Drizzle, TypeORM, Sequelize and Prisma, transaction rollback with Prisma and Sequelize, and a Sequelize migration on a populated table.
+
+The suite covers a finite set of behaviors. Multi-schema catalogs, gap locks, advanced stored programs, collations, named time zones and migration tools still have gaps. See [coverage and limitations](COMPATIBILITY.md#phases-3742), [supported SQL](GUIDE.md#supported-sql) and [live output](live-results.txt).
+
+## Development
+
+The checkout includes compiled WebAssembly builds. Run these commands from the repository root.
+
+```sh
+node demo.mjs
+node verify.mjs
+cargo test --release --locked
+node bench.mjs
+```
+
+[Rebuild the engine](GUIDE.md#verification-and-builds) · [Run the three-server comparison](COMPATIBILITY.md#reproduce-the-release-checks) · [Test sql-ddl-kit](KIT.md)
 
 ## Security and distribution
 
 Use trusted SQL and synthetic data. The optional socket accepts passwordless connections and relies on private directory permissions. Keep it accessible only to the test user. The embedded API starts no listener.
 
-The [release](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2) includes a JavaScript package, a complete archive and SHA256SUMS. Download the checksums alongside either archive and run `sha256sum -c SHA256SUMS --ignore-missing`. Release checks cover credentials, personal email addresses, certificates and local paths in source files and compiled assets.
+The [release](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3) includes a JavaScript package, a complete archive and SHA256SUMS. Download the checksums alongside either archive and run `sha256sum -c SHA256SUMS --ignore-missing`. Release checks cover credentials, personal email addresses, certificates and local paths in source files and compiled assets.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.txt) · [sql-ddl-kit license](SQL-DDL-KIT-LICENSE.txt) · [Build and verify](GUIDE.md#verification-and-builds)

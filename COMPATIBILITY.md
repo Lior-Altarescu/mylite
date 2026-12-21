@@ -2,6 +2,32 @@
 
 The target is the three newest MySQL release lines in [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). MyLite runs the same embedded Rust engine for all three profiles. Full MySQL compatibility remains open.
 
+## Phases 37–42
+
+[MyLite v0.1.0-rc.3](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.3) runs the same Rust implementation in Node, the browser and the local socket server. Fresh standalone reference servers ran in disposable directories with networking disabled. See [live output](live-results.txt), the [comparison runner](changes-live.mjs) and [native regression tests](tests/session_program.rs).
+
+| Phase and behavior | 9.7.4 | 26.7.0 | 26.10.0 |
+| --- | ---: | ---: | ---: |
+| 37 · Session autocommit, DDL boundaries, savepoints and rollback | 26/26 | 26/26 | 26/26 |
+| 38 · Ordered locking reads, limits, offsets, NOWAIT and SKIP LOCKED | 6/6 | 6/6 | 6/6 |
+| 39 · Local integers, assignment, SELECT INTO and cardinality errors | 14/14 | 14/14 | 14/14 |
+| 40 · IF, ELSEIF, ELSE, nested branches and WHILE loops | 11/11 | 11/11 | 11/11 |
+| 41 · OUT, INOUT, session variables, affected counts and invalid arguments | 14/14 | 14/14 | 14/14 |
+| 42 · Compact dates, timestamp arithmetic, formatting and signed durations | 14/14 | 14/14 | 14/14 |
+| **New SQL cases** | **85/85** | **85/85** | **85/85** |
+| [mysql2 protocol and session checks](wire-live.mjs) | 47/47 | 47/47 | 47/47 |
+
+The same cases run once per server. Counts include setup and cleanup. For each SQL statement the runner compares ordered rows, affected counts, or the error number and SQLSTATE. It does not compare every warning, protocol field or query plan. The protocol suite includes two sessions competing for locks and a two-writer deadlock. The [ORM tests](integration/orm.mjs) verify basic CRUD, rollback through Sequelize and Prisma, and a Sequelize migration.
+
+All earlier comparison groups ran again, including the 92 SQL cases from rc.2, 10,894 scalar results and 2,116 generated statements per version. Four deterministic seeds cover the generated workload. Release checks also included 30 Rust integration tests, Node, sql-ddl-kit and Chromium. See [reproduction instructions](#reproduce-the-release-checks).
+
+### Boundaries of the new behavior
+
+- A single-table locking read sorts by ordinary columns before applying LIMIT. The engine tracks matched row IDs. InnoDB can lock additional index ranges, gaps and rows visited by an execution plan. Repeatable reads take a snapshot at transaction start. A concurrent change may cause a stale-snapshot error.
+- Procedures accept integer parameters and locals. Output arguments must be session variables. Control flow is bounded to 100,000 execution steps. Cursors, condition handlers, nested declarations, general variable expressions, multiple result sets and full MySQL error recovery are incomplete. A failing CALL can undo earlier writes in the procedure.
+- Calendar arithmetic counts complete months, years and quarters. Named time zones, permissive invalid dates, fractional time conversions and many format directives remain incomplete.
+- The previous [write, metadata and protocol limitations](#remaining-differences) still apply. MyLite supports a single application schema and a subset of server behavior. A passing suite establishes agreement on the exercised cases only.
+
 ## Phases 31–36
 
 [MyLite v0.1.0-rc.2](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2) passed these checks against fresh standalone MySQL servers. The engine and socket server run in Rust. Node drives the comparisons. The test run used no Docker. [View the live results](live-results.txt).

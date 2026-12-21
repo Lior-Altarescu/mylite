@@ -1,6 +1,6 @@
 {
   "name": "mylite",
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0-rc.3",
   "private": true,
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",
@@ -22,6 +22,7 @@
     "COMPATIBILITY.md",
     "SQL-DDL-KIT-LICENSE.txt",
     "GUIDE.md",
+    "docs",
     "live-results.txt",
     "bench.mjs"
   ]

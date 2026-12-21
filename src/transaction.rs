@@ -15,7 +15,15 @@ impl Database {
             self.restore(tx.start);
         }
     }
-    fn begin(&mut self) {
+    pub(super) fn finish_pending(&mut self) -> Result<()> {
+        self.command(
+            program::Command::Sql(Statement::Commit { chain: false }, Default::default()),
+            &[],
+            false,
+        )?;
+        Ok(())
+    }
+    pub(super) fn begin(&mut self) {
         // A second BEGIN commits the previous transaction.
         self.transaction = Some(Transaction {
             start: self.tables.clone(),
@@ -79,7 +87,11 @@ impl Database {
                     chain: false,
                     savepoint: Some(name),
                 } => {
-                    let tx = self.transaction.as_mut().ok_or("no active transaction")?;
+                    if self.transaction.is_none() && matches!(stmt, Savepoint { .. }) {
+                        return Ok(json!({"affectedRows":0}));
+                    }
+                    let missing = || format!("1305 42000 SAVEPOINT {name} does not exist");
+                    let tx = self.transaction.as_mut().ok_or_else(missing)?;
                     let key = name.value.to_ascii_lowercase();
                     let existing = tx.points.iter().position(|(n, _)| *n == key);
                     if matches!(stmt, Savepoint { .. }) {
@@ -89,7 +101,7 @@ impl Database {
                         }
                         points.push((key, self.tables.clone()));
                     } else {
-                        let i = existing.ok_or_else(|| format!("unknown savepoint {name}"))?;
+                        let i = existing.ok_or_else(missing)?;
                         let points = Rc::make_mut(&mut tx.points);
                         if matches!(stmt, ReleaseSavepoint { .. }) {
                             points.remove(i);

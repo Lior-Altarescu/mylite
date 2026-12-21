@@ -283,7 +283,12 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
             if word(t) == "BEGIN" {
                 block = true
             }
-            if word(t) == "END" && tokens[i - 1] == Token::SemiColon {
+            if word(t) == "END"
+                && tokens[i - 1] == Token::SemiColon
+                && !tokens
+                    .get(i + 1)
+                    .is_some_and(|t| matches!(word(t).as_str(), "IF" | "WHILE"))
+            {
                 block = false
             }
         }

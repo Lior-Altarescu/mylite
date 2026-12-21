@@ -121,8 +121,8 @@ See [the compatibility report](COMPATIBILITY.md) for measurements, commands and 
 | Writes | INSERT VALUES and INSERT SELECT, INSERT IGNORE, REPLACE, ON DUPLICATE KEY UPDATE, single-table UPDATE and DELETE, multiple assignments evaluated left to right |
 | Expressions | Positional parameters, integer addition, subtraction and multiplication, comparisons, AND, OR, IS NULL, IS NOT NULL, IN and selected CASE, ROUND, ABS, COALESCE, NULLIF, DIV, XOR and null-safe equality expressions |
 | Indexes | Inline indexes, CREATE INDEX and CREATE UNIQUE INDEX on existing data. Primary, unique and secondary indexes are maintained on writes |
-| Stored objects | Simple writable views, sequential procedure bodies with CALL, integer functions in projections, BEFORE assignments and AFTER row triggers |
-| Temporal | DATE, DATETIME, TIME, TIMESTAMP, fractional seconds, UTC defaults, DATE_ADD, DATE_SUB, DATEDIFF and selected calendar functions |
+| Stored objects | Simple writable views, integer procedure parameters, declarations, SELECT INTO, IF and WHILE, integer functions in projections, BEFORE assignments and AFTER row triggers |
+| Temporal | DATE, DATETIME, TIME, TIMESTAMP, fractional seconds, TIMESTAMPADD, TIMESTAMPDIFF, TIME_TO_SEC, SEC_TO_TIME, MONTHNAME, DAYNAME, UTC defaults, DATE_ADD, DATE_SUB, DATEDIFF and selected calendar functions |
 | JSON | JSON columns and constructors, extraction with paths or arrows, validation, containment, selected mutations and inspection functions |
 | Query composition | Nonrecursive and simple recursive CTEs, derived tables, UNION and UNION ALL, scalar, EXISTS and IN subqueries with selected qualified correlations, HAVING, ROW_NUMBER, RANK and DENSE_RANK |
 | Scalar expressions | Selected CAST conversions, IF, IFNULL, CONCAT, SUBSTRING, LENGTH, CHAR_LENGTH, MOD, CEIL, FLOOR and other numeric and string functions |
@@ -169,7 +169,7 @@ try {
 }
 ```
 
-Each handle has one transaction. The following rules apply to isolated handles. BEGIN and START TRANSACTION commit an existing transaction before starting another. COMMIT and ROLLBACK support AND CHAIN. Rollback to a savepoint keeps that point and discards later ones. Reusing a name replaces the previous marker. Savepoints require an active transaction. A failed DML statement leaves the transaction open. Generated IDs from successful inserts remain consumed after rollback. Non-temporary CREATE TABLE, CREATE INDEX, ALTER TABLE and permanent DROP TABLE implicitly commit preceding work. Temporary tables can be created outside transactions. Autocommit switching remains unsupported.
+Each handle has one transaction. The following rules apply to isolated handles. BEGIN and START TRANSACTION commit an existing transaction before starting another. COMMIT and ROLLBACK support AND CHAIN. Rollback to a savepoint keeps that point and discards later ones. Reusing a name replaces the previous marker. A savepoint outside a transaction with autocommit enabled has no lasting effect. A failed DML statement leaves the transaction open. Generated IDs from successful inserts remain consumed after rollback. Non-temporary CREATE TABLE, CREATE INDEX, ALTER TABLE and permanent DROP TABLE implicitly commit preceding work. Temporary tables can be created outside transactions. Autocommit is on by default. After `SET autocommit=0`, the next ordinary table read or write begins a transaction. COMMIT and ROLLBACK leave the mode unchanged. Switching back with `SET autocommit=1` commits pending work. Inspect the session setting with `SELECT @@autocommit`.
 
 fork() captures the current visible rows, including uncommitted edits, in a separate branch with no inherited transaction or savepoints. reset() rolls back active work, discards temporary tables and restores the default database. USE information_schema supports session selection only.
 
@@ -211,9 +211,41 @@ try {
 }
 ```
 
-The Rust API uses `Database::session()`. Open shared sessions outside transactions without temporary tables. Use SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED or REPEATABLE READ before BEGIN. Repeatable reads take a snapshot at BEGIN. Disjoint updates can merge on commit. Single-table locking reads support FOR UPDATE, NOWAIT and SKIP LOCKED. Embedded conflicting writes return 1205 immediately. NOWAIT returns 3572. The socket server retries blocked writes for up to five seconds and can detect cycles and abort a victim with 1213. Roll back failed transactions before retrying. Commit, full rollback, reset and close release locks. Finish shared transactions before DDL or another BEGIN. Shared handles do not support temporary tables.
+The Rust API uses `Database::session()`. Open shared sessions outside transactions without temporary tables. Use SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED or REPEATABLE READ before BEGIN. Repeatable reads take a snapshot at BEGIN. Disjoint updates can merge on commit. Single-table locking reads support FOR UPDATE, NOWAIT and SKIP LOCKED. Embedded conflicting writes return 1205 immediately. NOWAIT returns 3572. The socket server retries blocked writes for up to five seconds and can detect cycles and abort a victim with 1213. Roll back failed transactions before retrying. Commit, full rollback, reset and close release locks. A new BEGIN and ordinary non-temporary table DDL commit pending shared writes. Locking reads support LIMIT with simple column ordering. Shared handles do not support temporary tables.
 
-Use integer IN parameters and names distinct from SQL keywords and column names. Procedures accept sequential statements inside BEGIN and END and expose the final result. BEFORE INSERT and UPDATE triggers accept one SET NEW.column assignment. AFTER triggers accept a single write. Writes through views require a simple SELECT * from one table and can include a filter. Use explicit columns in read-only views for stable results across schema changes.
+### Calling an integer procedure
+
+Use parameter and local names that differ from SQL keywords and unqualified column names. Declare integer locals at the start of the procedure. Each invocation starts with fresh local values. The following example reads five units, reserves two and returns the remaining quantity.
+
+```js
+import { MyLite } from 'mylite';
+const db = new MyLite();
+try {
+  db.exec(`
+    CREATE TABLE stock (id INT PRIMARY KEY, qty INT);
+    INSERT INTO stock VALUES (1, 5);
+    CREATE PROCEDURE reserve_units(IN requested INT, OUT remaining INT)
+    BEGIN
+      DECLARE available INT;
+      SELECT qty INTO available FROM stock WHERE id = 1;
+      IF requested > 0 AND requested <= available THEN
+        UPDATE stock SET qty = qty - requested WHERE id = 1;
+        SET remaining = available - requested;
+      ELSE
+        SET remaining = available;
+      END IF;
+    END;
+    CALL reserve_units(2, @leftover);
+  `);
+  console.log(db.query('SELECT @leftover AS qty').rows); // [{ qty: 3 }]
+} finally {
+  db.close();
+}
+```
+
+Use `INOUT` for an integer session variable that supplies an input and receives a new value. OUT and INOUT values become visible after successful completion. The engine limits each procedure call to 100,000 execution steps, including branches and assignments. This protects synchronous callers from unbounded loops. Exceeding the limit raises error 1317.
+
+BEFORE INSERT and UPDATE triggers accept one SET NEW.column assignment. AFTER triggers accept a single write. Writes through views require a simple SELECT * from one table and can include a filter. Use explicit columns in read-only views for stable results across schema changes.
 
 ## Limits
 
@@ -248,7 +280,7 @@ The server adapter uses asynchronous queries, a dedicated session and disposable
 
 ## Verification and builds
 
-Run the [standalone three-version comparisons](COMPATIBILITY.md#reproduce-without-docker) to test the Rust engine against real MySQL. See [phases 31–36](COMPATIBILITY.md#phases-3136) for tested behavior and remaining differences. Use strings for unsigned BIGINT parameters outside the JavaScript safe range and for JSON document input. JSON values are decoded on output. Temporal values use strings. The default clock uses UTC. SET time_zone supports fixed offsets.
+Run the [standalone three-version comparisons](COMPATIBILITY.md#reproduce-without-docker) to test the Rust engine against real MySQL. See [phases 37–42](COMPATIBILITY.md#phases-3742) for tested behavior and remaining differences. Use strings for unsigned BIGINT parameters outside the JavaScript safe range and for JSON document input. JSON values are decoded on output. Temporal values use strings. The default clock uses UTC. SET time_zone supports fixed offsets.
 
 For an optional differential test against MySQL 9.7 via mysql-wasm, use Node 24+ in this directory.
 

@@ -48,6 +48,7 @@ type Result<T> = std::result::Result<T, String>;
 pub struct Database {
     blocker: Option<u32>,
     wire_columns: bool,
+    manual_commit: bool,
     found_rows: bool,
     cache: prepared::Cache,
     shared: Option<session::Session>,
@@ -127,6 +128,9 @@ fn relation(f: &TableFactor) -> Result<(String, String)> {
     ))
 }
 impl Database {
+    pub fn autocommit(&self) -> bool {
+        !self.manual_commit
+    }
     pub fn configure_client(&mut self, found_rows: bool, charset: u8) {
         self.found_rows = found_rows;
         self.connection_collation = match charset {
@@ -668,6 +672,7 @@ impl Database {
             temporary: self.temporary.clone(),
             catalog: self.catalog.clone(),
             connection_collation: self.connection_collation,
+            manual_commit: self.manual_commit,
             zone: self.zone.clone(),
             read_committed: self.read_committed,
             mode: self.mode.clone(),
@@ -681,6 +686,7 @@ impl Database {
         self.connect()
     }
     pub fn reset(&mut self) {
+        self.manual_commit = false;
         self.cache.reset();
         self.abort();
         self.refresh();

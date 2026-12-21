@@ -3,7 +3,12 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
 use Cell::*;
 const BAD: &str = "1292 22007 Incorrect datetime value";
 fn date(t: &str) -> Result<NaiveDate> {
-    let d = NaiveDate::parse_from_str(t, "%Y-%m-%d").map_err(|_| BAD)?;
+    let format = if t.len() == 8 && t.bytes().all(|c| c.is_ascii_digit()) {
+        "%Y%m%d"
+    } else {
+        "%Y-%m-%d"
+    };
+    let d = NaiveDate::parse_from_str(t, format).map_err(|_| BAD)?;
     require((1000..=9999).contains(&d.year()), BAD)?;
     Ok(d)
 }
@@ -26,6 +31,11 @@ fn parts(t: &str) -> Result<(i64, i64, i64, u32)> {
     Ok((h, m, s, format!("{frac:0<9}").parse().map_err(|_| BAD)?))
 }
 fn datetime(t: &str) -> Result<NaiveDateTime> {
+    if t.len() == 14 && t.bytes().all(|c| c.is_ascii_digit()) {
+        let d = NaiveDateTime::parse_from_str(t, "%Y%m%d%H%M%S").map_err(|_| BAD)?;
+        require(d.year() >= 1000, BAD)?;
+        return Ok(d);
+    }
     let (d, t) = t.split_once([' ', 'T']).unwrap_or((t, "00:00:00"));
     let (h, m, s, n) = parts(t)?;
     date(d)?
@@ -79,7 +89,8 @@ pub(super) fn arity(name: &str) -> Option<usize> {
     match name {
         "YEAR" | "MONTH" | "DAY" | "DAYOFMONTH" | "DAYOFYEAR" | "DAYOFWEEK" | "WEEKDAY"
         | "QUARTER" | "DATE" | "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND" | "LAST_DAY" => Some(1),
-        "CONVERT_TZ" => Some(3),
+        "TIME_TO_SEC" | "SEC_TO_TIME" | "DAYNAME" | "MONTHNAME" => Some(1),
+        "TIMESTAMPDIFF" | "TIMESTAMPADD" | "CONVERT_TZ" => Some(3),
         "DATEDIFF" | "ADDDATE" | "SUBDATE" | "DATE_FORMAT" => Some(2),
         _ => None,
     }
@@ -88,9 +99,49 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
     if a.contains(&Null) {
         return Ok(Null);
     }
-    let Text(t) = &a[0] else {
-        return Err(BAD.into());
+    if name == "SEC_TO_TIME" {
+        let Num(n) = a[0] else { return Err(BAD.into()) };
+        let s = n.unsigned_abs().min(3020399);
+        return Ok(Text(format!(
+            "{}{:02}:{:02}:{:02}",
+            if n < 0 { "-" } else { "" },
+            s / 3600,
+            s / 60 % 60,
+            s % 60
+        )));
+    }
+    if name == "TIMESTAMPDIFF" || name == "TIMESTAMPADD" {
+        let Text(unit) = &a[0] else {
+            return Err(BAD.into());
+        };
+        if name == "TIMESTAMPADD" {
+            return interval(a[2].clone(), a[1].clone(), unit, false);
+        }
+        let (Ok(start), Ok(end)) = (
+            datetime(&functions::string(&a[1])),
+            datetime(&functions::string(&a[2])),
+        ) else {
+            return Ok(Null);
+        };
+        return difference(unit, start, end).map(Num);
+    }
+    let text;
+    let t = match &a[0] {
+        Num(n) => {
+            text = n.to_string();
+            &text
+        }
+        Text(t) => t,
+        _ => return Err(BAD.into()),
     };
+    if name == "TIME_TO_SEC" {
+        let Ok((h, m, s, _)) = parts(t.trim_start_matches('-')) else {
+            return Ok(Null);
+        };
+        return Ok(Num(
+            (h * 3600 + m * 60 + s) * if t.starts_with('-') { -1 } else { 1 }
+        ));
+    }
     if matches!(name, "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND") {
         let (h, m, s, n) = parts(
             t.split_once(' ')
@@ -116,6 +167,8 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
     }
     let d = dt.date();
     Ok(match name {
+        "DAYNAME" => Text(d.format("%A").to_string()),
+        "MONTHNAME" => Text(d.format("%B").to_string()),
         "YEAR" => Num(d.year() as i64),
         "MONTH" => Num(d.month() as i64),
         "QUARTER" => Num((d.month0() / 3 + 1) as i64),
@@ -149,6 +202,31 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
                     continue;
                 }
                 let f = match chars.next() {
+                    Some('a') => "%a",
+                    Some('b') => "%b",
+                    Some('c') => "%-m",
+                    Some('e') => "%-d",
+                    Some('h' | 'I') => "%I",
+                    Some('j') => "%j",
+                    Some('k') => "%-H",
+                    Some('l') => "%-I",
+                    Some('p') => "%p",
+                    Some('r') => "%I:%M:%S %p",
+                    Some('T') => "%H:%M:%S",
+                    Some('w') => "%w",
+                    Some('v') => "%V",
+                    Some('x') => "%G",
+                    Some('D') => {
+                        let day = d.day();
+                        let suffix = match day {
+                            1 | 21 | 31 => "st",
+                            2 | 22 => "nd",
+                            3 | 23 => "rd",
+                            _ => "th",
+                        };
+                        out.push_str(&format!("{day}{suffix}"));
+                        continue;
+                    }
                     Some('i') => "%M",
                     Some('M') => "%B",
                     Some('s' | 'S') => "%S",
@@ -198,10 +276,15 @@ pub(super) fn interval(value: Cell, amount: Cell, unit: &str, subtract: bool) ->
     }
     let dt = datetime(&t)?;
     let new = match unit {
-        "YEAR" | "MONTH" => {
+        "MICROSECOND" => dt.checked_add_signed(TimeDelta::microseconds(n)),
+        "YEAR" | "QUARTER" | "MONTH" => {
             let months = n
                 .unsigned_abs()
-                .checked_mul(if unit == "YEAR" { 12 } else { 1 })
+                .checked_mul(match unit {
+                    "YEAR" => 12,
+                    "QUARTER" => 3,
+                    _ => 1,
+                })
                 .ok_or(BAD)?;
             let m = chrono::Months::new(months.try_into().map_err(|_| BAD)?);
             if n < 0 {
@@ -225,13 +308,13 @@ pub(super) fn interval(value: Cell, amount: Cell, unit: &str, subtract: bool) ->
         }
     };
     Ok(match new {
-        Some(d) if (1000..=9999).contains(&d.year()) => Text(
-            if t.len() == 10 && !matches!(unit, "HOUR" | "MINUTE" | "SECOND") {
-                d.date().to_string()
-            } else {
-                d.to_string()
-            },
-        ),
+        Some(d) if (1000..=9999).contains(&d.year()) => Text(if unit == "MICROSECOND" {
+            d.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+        } else if matches!(t.len(), 8 | 10) && !matches!(unit, "HOUR" | "MINUTE" | "SECOND") {
+            d.date().to_string()
+        } else {
+            d.to_string()
+        }),
         _ => Null,
     })
 }
@@ -369,4 +452,34 @@ pub(crate) fn display_timestamp(utc: &str) -> String {
     } else {
         utc.into()
     }
+}
+
+fn difference(unit: &str, start: NaiveDateTime, end: NaiveDateTime) -> Result<i64> {
+    // Calendar units count complete anniversaries. Sub-month units use elapsed time.
+    if matches!(unit, "YEAR" | "QUARTER" | "MONTH") {
+        let (lo, hi, sign) = if start <= end {
+            (start, end, 1)
+        } else {
+            (end, start, -1)
+        };
+        let months = i64::from(hi.year() - lo.year()) * 12 + i64::from(hi.month())
+            - i64::from(lo.month())
+            - i64::from((hi.day(), hi.time()) < (lo.day(), lo.time()));
+        return Ok(sign * months
+            / match unit {
+                "YEAR" => 12,
+                "QUARTER" => 3,
+                _ => 1,
+            });
+    }
+    let duration = end - start;
+    Ok(match unit {
+        "MICROSECOND" => duration.num_microseconds().ok_or(BAD)?,
+        "SECOND" => duration.num_seconds(),
+        "MINUTE" => duration.num_minutes(),
+        "HOUR" => duration.num_hours(),
+        "DAY" => duration.num_days(),
+        "WEEK" => duration.num_weeks(),
+        _ => return Err("1064 42000 Unknown interval unit".into()),
+    })
 }

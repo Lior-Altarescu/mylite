@@ -52,6 +52,7 @@ impl Database {
         let mut other = hub.borrow().committed.fork();
         other.catalog = None;
         other.connection_collation = None;
+        other.manual_commit = false;
         other.zone = None;
         other.read_committed = false;
         other.relaxed = false;
@@ -81,9 +82,7 @@ impl Database {
         require(
             lock.lock_type == LockType::Update
                 && lock.of.is_none()
-                && (skip || nowait || lock.nonblock.is_none())
-                && q.limit.is_none()
-                && q.offset.is_none(),
+                && (skip || nowait || lock.nonblock.is_none()),
             "unsupported lock clause",
         )?;
         let SetExpr::Select(s) = &*q.body else {
@@ -112,12 +111,38 @@ impl Database {
             }
         }
         let t = self.table(&name)?;
-        let filter = predicate(s.selection.as_ref(), &t.scope(&alias), &mut args.iter())?;
-        self.touched.extend(
-            t.matching(&filter)?
-                .into_iter()
-                .map(|id| (name.clone(), id)),
-        );
+        let scope = t.scope(&alias);
+        let mut params = args.iter();
+        let filter = predicate(s.selection.as_ref(), &scope, &mut params)?;
+        let mut ids = t.matching(&filter)?;
+        if q.limit.is_some() {
+            let (limit, offset) = query::page_bounds(q, &mut params)?;
+            if let Some(order) = &q.order_by {
+                let keys = order
+                    .exprs
+                    .iter()
+                    .map(|e| Ok((col(&scope, &e.expr)?, e.asc.unwrap_or(true))))
+                    .collect::<Result<Vec<_>>>()?;
+                ids.sort_by(|a, b| {
+                    let (l, r) = (t.rows.get(a).unwrap(), t.rows.get(b).unwrap());
+                    for &(i, asc) in &keys {
+                        let cmp = l[i].cmp(&r[i]);
+                        if !cmp.is_eq() {
+                            return if asc { cmp } else { cmp.reverse() };
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+            }
+            // A locking scan also visits rows consumed by OFFSET.
+            ids.truncate(if limit == 0 {
+                0
+            } else {
+                offset.saturating_add(limit)
+            });
+        }
+        self.touched
+            .extend(ids.into_iter().map(|id| (name.clone(), id)));
         q.locks.clear();
         Ok(nowait)
     }
@@ -155,6 +180,73 @@ impl Database {
     fn execute_command(&mut self, mut c: Command, args: &[Value], arrays: bool) -> Result<Value> {
         if let Command::Control(control) = c {
             return self.prepared_control(control, args, arrays);
+        }
+        if let Command::Sql(
+            Statement::SetVariable {
+                variables: OneOrManyWithParens::One(name),
+                value,
+                ..
+            },
+            _,
+        ) = &c
+        {
+            if matches!(
+                name.to_string().to_ascii_lowercase().as_str(),
+                "autocommit" | "@@autocommit" | "@@session.autocommit"
+            ) {
+                require(
+                    args.is_empty() && value.len() == 1,
+                    "1231 42000 Invalid autocommit value",
+                )?;
+                let enabled = match value[0]
+                    .to_string()
+                    .trim_matches('\'')
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "ON" | "TRUE" | "1" | "DEFAULT" => true,
+                    "OFF" | "FALSE" | "0" => false,
+                    _ => {
+                        return Err(
+                            "1231 42000 Variable 'autocommit' can't be set to that value".into(),
+                        )
+                    }
+                };
+                if self.manual_commit && enabled && self.transaction.is_some() {
+                    self.finish_pending()?;
+                }
+                self.manual_commit = !enabled;
+                return Ok(json!({"affectedRows":0}));
+            }
+        }
+        if let Command::Sql(stmt, _) = &c {
+            use Statement::*;
+            let implicit_commit = matches!(
+                stmt,
+                AlterTable { .. }
+                    | CreateIndex(_)
+                    | Truncate { .. }
+                    | Drop {
+                        temporary: false,
+                        ..
+                    }
+                    | StartTransaction { .. }
+            ) || matches!(stmt,CreateTable(t) if !t.temporary);
+            if implicit_commit
+                && self.shared.is_some()
+                && self.transaction.is_some()
+                && args.is_empty()
+            {
+                self.finish_pending()?;
+            }
+            let access = matches!(
+                stmt,
+                Insert(_) | Update { .. } | Delete(_) | Savepoint { .. } | Call(_)
+            ) || matches!(stmt,Query(q) if !matches!(q.body.as_ref(),SetExpr::Select(s) if s.from.is_empty()));
+            if self.manual_commit && access && self.transaction.is_none() {
+                self.refresh();
+                self.begin();
+            }
         }
         collation::begin_statement(self.connection_collation);
         temporal::begin_statement(self.zone.as_deref());

@@ -1,15 +1,15 @@
-# MyLite v0.1.0-rc.2
+# MyLite v0.1.0-rc.3
 
-This release candidate adds INSERT SELECT, INSERT IGNORE, REPLACE and ON DUPLICATE KEY UPDATE to the Rust engine. It also adds selected SQL modes, warning and error inspection, connection collations, LIKE escapes, SHOW INDEX and SHOW FULL COLUMNS.
+MyLite is an in-memory Rust database for testing MySQL applications. This release candidate adds session autocommit, ordered locking reads with LIMIT, integer procedure locals and output parameters, IF and WHILE, and more timestamp arithmetic.
 
-On each of MySQL 9.7.4, 26.7.0 and 26.10.0, 92 new SQL comparisons and 26 mysql2 checks passed. Drizzle, TypeORM, Sequelize and Prisma passed basic CRUD. The Sequelize migration test also passed.
+All 85 new SQL cases and 47 mysql2 checks passed on each of MySQL 9.7.4, 26.7.0 and 26.10.0. The ORM suite now checks rollback through Prisma and Sequelize.
 
-MyLite implements a subset of MySQL for trusted tests. Use real MySQL to verify application-specific migrations and concurrency. Triggered upserts, full collations, multi-schema catalogs and stored program control flow remain incomplete.
+This is a partial MySQL implementation for trusted tests. Procedures have a 100,000-step limit. Multi-schema catalogs, lock scheduling, stored program error handling, collations and temporal conversions still have gaps.
 
 ## Downloads
 
-- `mylite-0.1.0-rc.2.tgz` contains JavaScript and WebAssembly builds for Node and browsers. Install it with `npm install ./mylite-0.1.0-rc.2.tgz`.
-- `mylite-0.1.0-rc.2.tar.gz` includes source, tests, both WebAssembly builds and the Linux x86-64 executable. Keep its passwordless Unix socket private.
+- `mylite-0.1.0-rc.3.tgz` contains the Node and browser package. Install the downloaded file with `npm install ./mylite-0.1.0-rc.3.tgz`.
+- `mylite-0.1.0-rc.3.tar.gz` includes the source, tests, WebAssembly builds and Linux x86-64 executable. Keep the passwordless socket private.
 - `SHA256SUMS` covers both archives. Run `sha256sum -c SHA256SUMS --ignore-missing` in the download directory.
 
-[Quick start and benchmarks](https://github.com/Lior-Altarescu/mylite/blob/main/README.md) · [Test coverage and gaps](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.2/COMPATIBILITY.md)
+[Quick start](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.3/README.md) · [How it works](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.3/README.md#how-it-works) · [Coverage and limits](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.3/COMPATIBILITY.md)

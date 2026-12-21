@@ -12,6 +12,9 @@ enum Output {
 }
 impl Output {
     fn parse(e: &Expr, s: &Scope, db: &Database, params: &mut Args) -> Result<Self> {
+        if let Some(name) = prepared::user_name(e) {
+            return Ok(Self::Constant(db.cache.user_value(&name)?));
+        }
         if let Some(t) = temporal::current(e) {
             return Ok(Self::Constant(t?.eval(&[])?));
         }
@@ -664,7 +667,7 @@ impl Database {
     }
 }
 
-pub(super) fn paginate(q: &Query, args: &mut Args, results: &mut Vec<Row>) -> Result<()> {
+pub(super) fn page_bounds(q: &Query, args: &mut Args) -> Result<(usize, usize)> {
     let mut bound = |e: &Expr| match Term::bind(e, &vec![], args)?.eval(&[])? {
         Num(v) if v >= 0 => Ok(usize::try_from(v).unwrap_or(usize::MAX)),
         _ => Err("invalid LIMIT or OFFSET".to_string()),
@@ -681,6 +684,10 @@ pub(super) fn paginate(q: &Query, args: &mut Args, results: &mut Vec<Row>) -> Re
         .map(|o| bound(&o.value))
         .transpose()?
         .unwrap_or(0);
+    Ok((limit, offset))
+}
+pub(super) fn paginate(q: &Query, args: &mut Args, results: &mut Vec<Row>) -> Result<()> {
+    let (limit, offset) = page_bounds(q, args)?;
     results.drain(..offset.min(results.len()));
     results.truncate(limit);
     Ok(())

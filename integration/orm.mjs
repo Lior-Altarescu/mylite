@@ -88,6 +88,20 @@ async function run(socketPath) {
       assert.deepEqual(await t.findByPk(7, { raw: true }), data);
       await t.update({ name: "new" }, { where: { id: 7 } });
       assert.equal((await t.findByPk(7)).name, "new");
+      const tx = await db.transaction();
+      try {
+        await t.update(
+          { name: "pending" },
+          { where: { id: 7 }, transaction: tx },
+        );
+        assert.equal(
+          (await t.findByPk(7, { transaction: tx })).name,
+          "pending",
+        );
+      } finally {
+        await tx.rollback();
+      }
+      assert.equal((await t.findByPk(7)).name, "new");
       await t.destroy({ where: { id: 7 } });
     } finally {
       await db.close();
@@ -104,6 +118,24 @@ async function run(socketPath) {
       assert.equal(
         (await p.person.update({ where: { id: 7 }, data: { name: "new" } }))
           .name,
+        "new",
+      );
+      await assert.rejects(
+        p.$transaction(async (tx) => {
+          await tx.person.update({
+            where: { id: 7 },
+            data: { name: "pending" },
+          });
+          assert.equal(
+            (await tx.person.findUnique({ where: { id: 7 } })).name,
+            "pending",
+          );
+          throw new Error("rollback probe");
+        }),
+        /rollback probe/,
+      );
+      assert.equal(
+        (await p.person.findUnique({ where: { id: 7 } })).name,
         "new",
       );
       await p.person.delete({ where: { id: 7 } });

@@ -67,6 +67,18 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
       [1, 11],
     );
     await run("SELECT n FROM amounts WHERE id=1");
+    await run(
+      "CREATE PROCEDURE double_value(INOUT val INT) BEGIN SET val=val*2; END",
+    );
+    await run("SET @count_n=8");
+    await run("CALL double_value(@count_n)");
+    await run("SELECT @count_n AS result_n");
+    await run("DROP PROCEDURE double_value");
+    await run("BEGIN");
+    await run("UPDATE amounts SET n=100 WHERE id=1");
+    await run("ALTER TABLE amounts ADD COLUMN extra INT DEFAULT 5");
+    await run("ROLLBACK");
+    await run("SELECT id,n,extra FROM amounts");
     await run("DROP TABLE amounts");
     await run(
       "CREATE TABLE t(id INT AUTO_INCREMENT PRIMARY KEY,name VARCHAR(50) UNIQUE,n INT)",
@@ -92,6 +104,27 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
     await run("ROLLBACK");
     await run("SELECT n FROM t WHERE id=1");
     await run("SELECT SUM(n) AS total FROM t");
+    await run("SET autocommit=0");
+    await run("SELECT @@autocommit AS enabled");
+    await run("UPDATE t SET n=31 WHERE id=1");
+    await run("SELECT n FROM t WHERE id=1", undefined, two, remote);
+    await run("SET autocommit=1");
+    await run("SELECT n FROM t WHERE id=1", undefined, two, remote);
+    await run("BEGIN");
+    await run("SELECT id FROM t ORDER BY id LIMIT ? FOR UPDATE", [1]);
+    await run(
+      "SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED",
+      undefined,
+      two,
+      remote,
+    );
+    await run(
+      "SELECT id FROM t WHERE id=2 FOR UPDATE NOWAIT",
+      undefined,
+      two,
+      remote,
+    );
+    await run("ROLLBACK");
     for (const client of [local, ref])
       await assert.rejects(
         client.execute("INSERT INTO t(name) VALUES(?)", ["東京"]),

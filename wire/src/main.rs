@@ -25,11 +25,7 @@ struct Client {
 }
 impl Client {
     fn status(&self) -> u16 {
-        if self.db.in_transaction() {
-            3
-        } else {
-            2
-        }
+        u16::from(self.db.in_transaction()) | (u16::from(self.db.autocommit()) << 1)
     }
     fn request(&mut self, data: &[u8]) -> Result<Packets> {
         let mut input = Reader(data);
