@@ -75,7 +75,39 @@ impl Output {
                 _ => {}
             }
         }
-        if let Some((count, t)) = db.routines.get(&name.to_ascii_lowercase()) {
+        if matches!(
+            name.as_str(),
+            "GET_LOCK" | "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK"
+        ) {
+            require(
+                s.is_empty() && f.over.is_none(),
+                "advisory locks need a scalar SELECT",
+            )?;
+            let FunctionArguments::List(list) = &f.args else {
+                return Err("expected parameters".into());
+            };
+            let values = list
+                .args
+                .iter()
+                .map(|arg| {
+                    let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
+                        return Err("expected expression".into());
+                    };
+                    Term::bind(e, s, params)?.eval(&[])
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(Self::Constant(
+                db.advisory.get_or_init(session::Advisory::default).apply(
+                    db.session_id,
+                    &name,
+                    &values,
+                )?,
+            ));
+        }
+        if let Some((count, t)) = db
+            .routines
+            .get(&schema::key(db.schema(), &name.to_ascii_lowercase()))
+        {
             let FunctionArguments::List(list) = &f.args else {
                 return Err("expected parameters".into());
             };
@@ -357,6 +389,7 @@ impl Database {
         if let Some(q) = self.views.get(name) {
             let mut inner = self.clone();
             inner.views.remove_mut(name);
+            inner.selected = Some(schema::parts(name).0.into());
             inner.catalog = None;
             let (names, rows) = inner.select_rows(q, &mut [].iter(), false)?;
             Ok(Table::virtual_table(
@@ -485,7 +518,12 @@ impl Database {
         let mut hidden: Vec<_> = (0..scope.len()).map(|i| t.hidden(i)).collect();
         let mut joins = vec![];
         for j in s.from.iter().flat_map(|from| &from.joins) {
-            let (n, a) = self.resolve_table(&j.relation)?;
+            let metadata = matches!(&j.relation,TableFactor::Table{name,..} if name.0.len()==2 && name.0[0].value.eq_ignore_ascii_case("information_schema"));
+            let (n, a) = if metadata {
+                relation(&j.relation)?
+            } else {
+                self.resolve_table(&j.relation)?
+            };
             let a = if matches!(j.relation, TableFactor::Table { alias: Some(_), .. }) {
                 a
             } else {
@@ -495,7 +533,11 @@ impl Database {
                 !scope.iter().any(|(owner, _)| owner == &a),
                 "duplicate alias",
             )?;
-            let right = self.read_relation(&n)?;
+            let right = if metadata {
+                self.metadata(&n)?
+            } else {
+                self.read_relation(&n)?
+            };
             let start = scope.len();
             scope.extend(right.scope(&a));
             hidden.extend((0..scope.len() - start).map(|i| right.hidden(i)));

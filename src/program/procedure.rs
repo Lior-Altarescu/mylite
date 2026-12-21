@@ -4,9 +4,9 @@ use super::*;
 #[derive(Clone)]
 pub(super) enum Step {
     Assign(usize, Term),
-    Handler(String, bool, Option<(usize, Term)>),
+    Handler(String, bool, Action),
     Signal(String),
-    Open(String, Box<Query>),
+    Open(String, Box<Query>, Vec<usize>),
     Fetch(String, Vec<usize>),
     Close(String),
     Unless(Term, usize),
@@ -48,6 +48,28 @@ fn expression(tokens: &[Token], names: &[String]) -> Result<Term> {
         .map(|name| (String::new(), name.clone()))
         .collect();
     Term::bind(&expr, &scope, &mut [].iter())
+}
+fn bind_locals(tokens: &mut [Token], names: &[String]) -> Vec<usize> {
+    let mut bindings = vec![];
+    for i in 0..tokens.len() {
+        if i > 0 && tokens[i - 1] == Token::Period {
+            continue;
+        }
+        if let Some(j) = names
+            .iter()
+            .position(|n| word(&tokens[i]).eq_ignore_ascii_case(n))
+        {
+            bindings.push(j);
+            tokens[i] = Token::Placeholder("?".into());
+        }
+    }
+    bindings
+}
+#[derive(Clone)]
+pub(super) enum Action {
+    Set(usize, Term),
+    Errno(usize),
+    Resignal,
 }
 pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) -> Result<Program> {
     let mut steps = vec![];
@@ -144,11 +166,13 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
                         return Err(UNBALANCED.into());
                     };
                     require(word(f) == "FOR", UNBALANCED)?;
-                    let mut parser = Parser::new(&MySqlDialect {}).with_tokens(query.to_vec());
+                    let mut tokens = query.to_vec();
+                    let bindings = bind_locals(&mut tokens, &names);
+                    let mut parser = Parser::new(&MySqlDialect {}).with_tokens(tokens);
                     let q = parser.parse_query().map_err(|e| e.to_string())?;
                     require(parser.peek_token().token == Token::EOF, UNBALANCED)?;
                     require(
-                        cursors.insert(ident(name)?, q).is_none(),
+                        cursors.insert(ident(name)?, (q, bindings)).is_none(),
                         "1333 42000 Duplicate cursor",
                     )?;
                     continue;
@@ -172,9 +196,18 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
                     };
                     let assign = match action {
                         [set, t, Token::Eq, e @ ..] if word(set) == "SET" => {
-                            Some((slot(&names, t)?, expression(e, &names)?))
+                            Action::Set(slot(&names, t)?, expression(e, &names)?)
                         }
-                        [r] if word(r) == "RESIGNAL" => None,
+                        [get, diag, cond, num, t, Token::Eq, item]
+                            if word(get) == "GET"
+                                && word(diag) == "DIAGNOSTICS"
+                                && word(cond) == "CONDITION"
+                                && num.to_string() == "1"
+                                && word(item) == "MYSQL_ERRNO" =>
+                        {
+                            Action::Errno(slot(&names, t)?)
+                        }
+                        [r] if word(r) == "RESIGNAL" => Action::Resignal,
                         _ => return Err(UNBALANCED.into()),
                     };
                     steps.push(Step::Handler(cond, word(name) == "EXIT", assign));
@@ -223,9 +256,9 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
             }
             [cmd, n, rest @ ..] if matches!(word(cmd).as_str(), "OPEN" | "FETCH" | "CLOSE") => {
                 let name = ident(n)?;
-                let q = cursors.get(&name).ok_or("1324 42000 Undefined cursor")?;
+                let (q, bindings) = cursors.get(&name).ok_or("1324 42000 Undefined cursor")?;
                 steps.push(match (word(cmd).as_str(), rest) {
-                    ("OPEN", []) => Step::Open(name, q.clone()),
+                    ("OPEN", []) => Step::Open(name, q.clone(), bindings.clone()),
                     ("CLOSE", []) => Step::Close(name),
                     ("FETCH", [into, list @ ..]) if word(into) == "INTO" => Step::Fetch(
                         name,
@@ -265,19 +298,7 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
                 tokens.drain(i..end);
             }
         }
-        let mut bindings = vec![];
-        for i in 0..tokens.len() {
-            if i > 0 && tokens[i - 1] == Token::Period {
-                continue;
-            }
-            if let Some(j) = names
-                .iter()
-                .position(|n| word(&tokens[i]).eq_ignore_ascii_case(n))
-            {
-                bindings.push(j);
-                tokens[i] = Token::Placeholder("?".into());
-            }
-        }
+        let bindings = bind_locals(&mut tokens, &names);
         let mut parsed = Parser::new(&MySqlDialect {})
             .with_tokens(tokens)
             .parse_statements()
@@ -329,12 +350,16 @@ impl Program {
                 match step {
                     Step::Handler(cond, exit, action) => handlers.push((cond, *exit, action)),
                     Step::Signal(e) => return Err(e.clone()),
-                    Step::Open(name, q) => {
+                    Step::Open(name, q, bindings) => {
                         require(
                             !cursors.contains_key(name),
                             "1325 24000 Cursor is already open",
                         )?;
-                        let (_, rows) = db.select_rows(q, &mut [].iter(), true)?;
+                        let params: Vec<_> = bindings
+                            .iter()
+                            .map(|&i| internal_value(&frame[i]))
+                            .collect();
+                        let (_, rows) = db.select_rows(q, &mut params.iter(), true)?;
                         cursors.insert(name.clone(), rows.into_iter());
                     }
                     Step::Fetch(name, targets) => {
@@ -417,8 +442,14 @@ impl Program {
                     });
                 result = json!({"affectedRows":0});
                 match handler {
-                    Some((_, exit, Some((i, expr)))) => {
-                        frame[*i] = integer(expr.eval(frame)?)?;
+                    Some((_, exit, action)) => {
+                        match action {
+                            Action::Set(i, expr) => frame[*i] = integer(expr.eval(frame)?)?,
+                            Action::Errno(i) => {
+                                frame[*i] = Cell::Num(errno.parse().map_err(|_| e.clone())?)
+                            }
+                            Action::Resignal => return Err(e),
+                        }
                         if *exit {
                             break;
                         }

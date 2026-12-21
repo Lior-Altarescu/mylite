@@ -1,5 +1,36 @@
 # Fork and first-insert measurements
 
+## rc.5 compared with rc.4
+
+The first run measured 0.728 µs per fork at 100,000 rows. After deferring advisory lock allocation until a session or lock needs it, the same benchmark measured 0.532 µs. In the final paired run this was 4% above rc.4. The first insert took 30.657 µs, 5% above rc.4. Results vary with host load. Run `node bench-compare.mjs /path/to/rc4` on both checkouts using the same Node.js installation.
+
+```text
+baseline 1 0 rows, median batch averages in µs: fork 0.917 first insert 36.134
+1000 rows, median batch averages in µs: fork 0.623 first insert 31.800
+100000 rows, median batch averages in µs: fork 0.513 first insert 28.634
+current 1 0 rows, median batch averages in µs: fork 0.946 first insert 38.272
+1000 rows, median batch averages in µs: fork 0.593 first insert 31.985
+100000 rows, median batch averages in µs: fork 0.520 first insert 29.991
+current 2 0 rows, median batch averages in µs: fork 0.895 first insert 38.360
+1000 rows, median batch averages in µs: fork 0.620 first insert 33.157
+100000 rows, median batch averages in µs: fork 0.532 first insert 30.657
+baseline 2 0 rows, median batch averages in µs: fork 0.989 first insert 33.861
+1000 rows, median batch averages in µs: fork 0.640 first insert 32.051
+100000 rows, median batch averages in µs: fork 0.512 first insert 29.731
+baseline 3 0 rows, median batch averages in µs: fork 0.917 first insert 33.927
+1000 rows, median batch averages in µs: fork 0.642 first insert 30.637
+100000 rows, median batch averages in µs: fork 0.545 first insert 29.204
+current 3 0 rows, median batch averages in µs: fork 0.921 first insert 33.941
+1000 rows, median batch averages in µs: fork 0.588 first insert 32.275
+100000 rows, median batch averages in µs: fork 0.532 first insert 32.215
+0 fork 0.917 0.921 1.00
+0 insert 33.927 38.272 1.13
+1000 fork 0.64 0.593 0.93
+1000 insert 31.8 32.275 1.01
+100000 fork 0.513 0.532 1.04
+100000 insert 29.204 30.657 1.05
+```
+
 ## rc.4 compared with rc.3
 
 Run `node bench-compare.mjs /path/to/rc3` from the checkout. It alternates order across three pairs and compares medians. An optional second argument sets the maximum allowed ratio for any measurement, defaulting to 1.5. This coarse check passed on Linux x86-64 with Node.js 26.3.1. For 100,000 rows the first insert took about 5% longer. Host load and warmup affect these microbenchmarks.

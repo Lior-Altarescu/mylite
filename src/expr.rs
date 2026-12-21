@@ -644,7 +644,13 @@ impl Term {
                     *s as u32,
                     RoundingStrategy::MidpointAwayFromZero,
                 ))),
-                v @ (Null | Num(_)) => Ok(v),
+                Wide(n) => {
+                    let scale = (*s as i64).min(n.fractional_digit_count());
+                    Ok(Wide(
+                        n.with_scale_round(scale, bigdecimal::RoundingMode::HalfUp),
+                    ))
+                }
+                v @ (Null | Num(_) | Unsigned(_)) => Ok(v),
                 _ => Err("numeric argument required".into()),
             },
             In(x, list, negated) => {
@@ -708,6 +714,19 @@ impl Term {
                 }
                 if a == Null || b == Null {
                     return Ok(Null);
+                }
+                if *op == Op::Minus
+                    && matches!(a, Num(_) | Unsigned(_))
+                    && matches!(b, Num(_) | Unsigned(_))
+                {
+                    let unsigned_cast = |t: &Term| matches!(t,Cast(_,DataType::Custom(n,_)) if n.to_string().eq_ignore_ascii_case("unsigned"));
+                    if matches!(a, Unsigned(_))
+                        || matches!(b, Unsigned(_))
+                        || unsigned_cast(l)
+                        || unsigned_cast(r)
+                    {
+                        return numbers::unsigned_difference(&a, &b);
+                    }
                 }
                 if matches!(a, Wide(_) | Unsigned(_) | Sum(_) | Average(_))
                     || matches!(b, Wide(_) | Unsigned(_) | Sum(_) | Average(_))

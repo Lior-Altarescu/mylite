@@ -84,7 +84,29 @@ impl Database {
         }
         self.check_drop_schema(name)?;
         self.schemas.remove_mut(name);
+        for (key, _) in self.procedures.clone().iter() {
+            if parts(key).0 == name {
+                self.procedures.remove_mut(key);
+            }
+        }
+        for (key, _) in self.triggers.clone().iter() {
+            if parts(key).0 == name {
+                self.triggers.remove_mut(key);
+            }
+        }
+        for (key, _) in self.routines.clone().iter() {
+            if parts(key).0 == name {
+                self.routines.remove_mut(key);
+            }
+        }
         let mut count = 0;
+        for (key, _) in self.views.clone().iter() {
+            if parts(key).0 == name {
+                self.views.remove_mut(key);
+                count += 1;
+            }
+        }
+
         for (k, _) in self.tables.clone().iter() {
             if parts(k).0 == name {
                 self.tables.remove_mut(k);

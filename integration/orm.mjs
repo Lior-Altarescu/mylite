@@ -162,6 +162,36 @@ async function run(socketPath) {
     dialectOptions: { socketPath },
     logging: process.env.TRACE_SQL ? console.log : false,
   });
+  const optsModel = { timestamps: false, freezeTableName: true };
+  const Shelf = migrationDb.define(
+    "shelves",
+    { id: { type: DataTypes.INTEGER, primaryKey: true } },
+    optsModel,
+  );
+  const Book = migrationDb.define(
+    "books",
+    { id: { type: DataTypes.INTEGER, primaryKey: true } },
+    optsModel,
+  );
+  Shelf.hasMany(Book, { foreignKey: "shelf_id" });
+  Book.belongsTo(Shelf, { foreignKey: "shelf_id" });
+  try {
+    await c.query("CREATE TABLE shelves(id INT PRIMARY KEY)");
+    await c.query(
+      "CREATE TABLE books(id INT PRIMARY KEY,shelf_id INT, FOREIGN KEY(shelf_id) REFERENCES shelves(id))",
+    );
+    const shelf = await Shelf.create({ id: 1 });
+    await shelf.createBook({ id: 42 });
+    assert.equal((await shelf.getBooks())[0].id, 42);
+    assert.equal((await (await Book.findByPk(42)).getShelf()).id, 1);
+    out.push("sequelize associations");
+  } catch (e) {
+    console.error("associations", e.sql, e.message);
+    process.exitCode = 1;
+  } finally {
+    await c.query("DROP TABLE IF EXISTS books");
+    await c.query("DROP TABLE IF EXISTS shelves");
+  }
   const qi = migrationDb.getQueryInterface();
   try {
     await qi.createTable("stock_items", {
@@ -268,7 +298,11 @@ async function run(socketPath) {
     assert.equal((await c.query("SELECT qty FROM inventory"))[0][0].qty, 5);
     assert.equal(
       (await c.query("SELECT * FROM __drizzle_migrations"))[0].length,
-      1,
+      2,
+    );
+    assert.equal(
+      (await c.query("SELECT reserved FROM inventory"))[0][0].reserved,
+      0,
     );
     out.push("drizzle migration");
   } catch (e) {
@@ -277,6 +311,34 @@ async function run(socketPath) {
   } finally {
     await c.query("DROP TABLE IF EXISTS inventory");
     await c.query("DROP TABLE IF EXISTS __drizzle_migrations");
+  }
+  const Widget = new EntitySchema({
+    name: "widgets",
+    columns: { id: { type: Number, primary: true }, label: { type: String } },
+  });
+  const sync = new DataSource({
+    type: "mysql",
+    username: "root",
+    database: "ddl_test",
+    extra: { socketPath },
+    entities: [Widget],
+    logging: !!process.env.TRACE_SQL,
+  });
+  try {
+    await sync.initialize();
+    await sync.synchronize();
+    await sync.getRepository(Widget).insert({ id: 7, label: "blue" });
+    assert.equal(
+      (await sync.getRepository(Widget).findOneBy({ id: 7 })).label,
+      "blue",
+    );
+    out.push("typeorm sync");
+  } catch (e) {
+    console.error("sync failure", e.query, e.message);
+    process.exitCode = 1;
+  } finally {
+    if (sync.isInitialized) await sync.destroy();
+    await c.query("DROP TABLE IF EXISTS widgets");
   }
   const prisma = new PrismaClient({
     datasourceUrl: "mysql://root@localhost/ddl_test?socket=" + socketPath,
@@ -291,6 +353,42 @@ async function run(socketPath) {
   } finally {
     await prisma.$disconnect();
     await c.query("DROP TABLE IF EXISTS person");
+  }
+  try {
+    const deploy = () =>
+      execFileSync(
+        process.execPath,
+        [
+          resolve(process.argv[3], "node_modules/prisma/build/index.js"),
+          "migrate",
+          "deploy",
+          "--schema",
+          fileURLToPath(new URL("./deploy/schema.prisma", import.meta.url)),
+        ],
+        {
+          encoding: "utf8",
+          timeout: 20000,
+          env: {
+            ...process.env,
+            DATABASE_URL:
+              "mysql://root@localhost/ddl_test?socket=" + socketPath,
+          },
+        },
+      );
+    assert.match(deploy(), /successfully applied/i);
+    await c.query("INSERT INTO person VALUES(1,'test')");
+    assert.match(deploy(), /no pending migrations/i);
+    assert.deepEqual((await c.query("SELECT * FROM person"))[0], [
+      { id: 1, name: "test" },
+    ]);
+    assert.equal(
+      (await c.query("SELECT * FROM _prisma_migrations"))[0].length,
+      1,
+    );
+    out.push("prisma deploy and replay");
+  } finally {
+    await c.query("DROP TABLE IF EXISTS person");
+    await c.query("DROP TABLE IF EXISTS _prisma_migrations");
   }
   await c.end();
   return out;

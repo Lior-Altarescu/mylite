@@ -124,10 +124,10 @@ impl Database {
             "TRIGGERS" => {
                 for (name, t) in self.triggers.iter() {
                     rows.push(vec![
-                        Text("ddl_test".into()),
-                        Text(name.clone()),
+                        Text(schema::parts(name).0.into()),
+                        Text(schema::parts(name).1.into()),
                         Text(t.event.clone()),
-                        Text(t.table.clone()),
+                        Text(schema::parts(&t.table).1.into()),
                         Text(
                             if t.before.is_some() {
                                 "BEFORE"
@@ -149,15 +149,15 @@ impl Database {
             "ROUTINES" => {
                 for (name, _) in self.routines.iter() {
                     rows.push(vec![
-                        Text("ddl_test".into()),
-                        Text(name.clone()),
+                        Text(schema::parts(name).0.into()),
+                        Text(schema::parts(name).1.into()),
                         Text("FUNCTION".into()),
                     ]);
                 }
                 for (name, _) in self.procedures.iter() {
                     rows.push(vec![
-                        Text("ddl_test".into()),
-                        Text(name.clone()),
+                        Text(schema::parts(name).0.into()),
+                        Text(schema::parts(name).1.into()),
                         Text("PROCEDURE".into()),
                     ]);
                 }
@@ -166,8 +166,8 @@ impl Database {
             "VIEWS" => {
                 for (name, q) in self.views.iter() {
                     rows.push(vec![
-                        Text("ddl_test".into()),
-                        Text(name.clone()),
+                        Text(schema::parts(name).0.into()),
+                        Text(schema::parts(name).1.into()),
                         Text(q.to_string()),
                     ]);
                 }
@@ -176,11 +176,12 @@ impl Database {
             "TABLES" => {
                 for (name, _) in self.views.iter() {
                     rows.push(vec![
-                        Text("ddl_test".into()),
-                        Text(name.clone()),
+                        Text(schema::parts(name).0.into()),
+                        Text(schema::parts(name).1.into()),
                         Text("VIEW".into()),
                         Null,
                         Null,
+                        Text("VIEW".into()),
                     ]);
                 }
                 for (key_name, t) in self.permanent() {
@@ -197,6 +198,14 @@ impl Database {
                         Text("BASE TABLE".into()),
                         Text(engine.into()),
                         Num(t.rows.size() as i64),
+                        Text(match &t.ddl().comment {
+                            Some(
+                                CommentDef::WithEq(s)
+                                | CommentDef::WithoutEq(s)
+                                | CommentDef::AfterColumnDefsWithoutEq(s),
+                            ) => s.clone(),
+                            None => String::new(),
+                        }),
                     ]);
                 }
                 &[
@@ -205,6 +214,7 @@ impl Database {
                     "TABLE_TYPE",
                     "ENGINE",
                     "TABLE_ROWS",
+                    "TABLE_COMMENT",
                 ]
             }
             "PARTITIONS" => {
@@ -659,6 +669,7 @@ impl Database {
             .to_ascii_lowercase();
         Some(match name.as_str() {
             "socket" => Text(self.socket.clone().unwrap_or_default()),
+            "lower_case_table_names" => Num(0),
             "max_allowed_packet" => Num(67108864),
             "wait_timeout" => Num(28800),
             "version" => Text(self.version.release().into()),

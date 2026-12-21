@@ -15,7 +15,7 @@ assert.equal(
 const math = source
   .toString()
   .split("\n")
-  .slice(0, 166)
+  .slice(0, 173)
   .filter((line) => /^select /i.test(line) && !/\b(from|rand)\b/i.test(line));
 function* randomWrites(seed) {
   function next(n) {
@@ -46,6 +46,7 @@ function* randomWrites(seed) {
     yield next(4) ? "COMMIT" : "ROLLBACK";
     yield "SELECT * FROM fuzz ORDER BY id";
     yield "SELECT * FROM mirror ORDER BY id";
+    yield "SELECT f.id,f.n,m.n FROM fuzz f LEFT JOIN mirror m ON f.id=m.id ORDER BY f.id";
   }
 }
 for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
@@ -53,6 +54,7 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
     user: "root",
     socketPath: process.argv[2] + "/" + v + ".s",
     rowsAsArray: true,
+    supportBigNumbers: true,
     flags: "-IGNORE_SPACE",
   });
   const schema = "release_" + process.pid;
@@ -124,6 +126,7 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
             for (const [j, x] of a[0].entries()) {
               const y = b[0][j];
               if (
+                (typeof x === "string" && /^-?\d{16,}$/.test(x)) ||
                 x === null ||
                 y === null ||
                 (sql.toLowerCase().includes("format(") && typeof x === "string")

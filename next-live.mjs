@@ -88,6 +88,93 @@ const phases = {
     "DROP DATABASE tenant_b",
     "DROP DATABASE tenant_a",
   ],
+  49: [
+    "CREATE DATABASE tenant_a",
+    "CREATE DATABASE tenant_b",
+    "USE tenant_a",
+    "CREATE TABLE stocks(n INT)",
+    "CREATE VIEW current_stock AS SELECT * FROM stocks",
+    "CREATE PROCEDURE bump() UPDATE stocks SET n=n+1",
+    "CREATE TRIGGER adjust BEFORE INSERT ON stocks FOR EACH ROW SET NEW.n=NEW.n+1",
+    "INSERT INTO stocks VALUES(1)",
+    "SELECT * FROM current_stock",
+    "USE tenant_b",
+    "CREATE TABLE stocks(n INT)",
+    "CREATE VIEW current_stock AS SELECT * FROM stocks",
+    "CREATE PROCEDURE bump() UPDATE stocks SET n=n+1",
+    "CREATE TRIGGER adjust BEFORE INSERT ON stocks FOR EACH ROW SET NEW.n=NEW.n+2",
+    "INSERT INTO stocks VALUES(1)",
+    "SELECT * FROM current_stock",
+    "CALL tenant_a.bump()",
+    "SELECT DATABASE()",
+    "SELECT * FROM tenant_a.current_stock",
+    "INSERT INTO tenant_a.current_stock VALUES(8)",
+    "SELECT * FROM tenant_a.stocks ORDER BY n",
+    "SELECT * FROM stocks",
+    "SELECT ROUTINE_SCHEMA,ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA IN ('tenant_a','tenant_b') ORDER BY ROUTINE_SCHEMA",
+    "DROP DATABASE tenant_a",
+    "SELECT * FROM current_stock",
+    "DROP VIEW current_stock",
+    "DROP TRIGGER adjust",
+    "DROP PROCEDURE bump",
+  ],
+  50: [
+    "BEGIN",
+    "SELECT n FROM stocks FOR SHARE",
+    "SELECT n FROM stocks FOR SHARE NOWAIT",
+    "SELECT n FROM stocks FOR UPDATE NOWAIT",
+    "ROLLBACK",
+  ],
+  51: [
+    "INSERT INTO stocks VALUES(8)",
+    "CREATE PROCEDURE above_min(IN threshold INT,OUT result_n INT) BEGIN DECLARE c CURSOR FOR SELECT n FROM stocks WHERE n>threshold ORDER BY n; DECLARE CONTINUE HANDLER FOR NOT FOUND SET result_n=-1; OPEN c; FETCH c INTO result_n; CLOSE c; END",
+    "CALL above_min(2,@n)",
+    "SELECT @n AS answer",
+    "CALL above_min(4,@n)",
+    "SELECT @n AS answer",
+    "CALL above_min(100,@n)",
+    "SELECT @n AS answer",
+    "CREATE PROCEDURE error_code(OUT result_n INT) BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION GET DIAGNOSTICS CONDITION 1 result_n=MYSQL_ERRNO; SIGNAL SQLSTATE '45000'; END",
+    "CALL error_code(@err)",
+    "SELECT @err AS errno",
+    "DROP PROCEDURE above_min",
+    "DROP PROCEDURE error_code",
+  ],
+  52: [
+    "SELECT CAST(2 AS UNSIGNED)-3",
+    "SELECT 1-CAST(2 AS UNSIGNED)",
+    "SET sql_mode='STRICT_TRANS_TABLES,NO_UNSIGNED_SUBTRACTION'",
+    "SELECT @@sql_mode",
+    "SELECT CAST(2 AS UNSIGNED)-3",
+    "SELECT 1-CAST(2 AS UNSIGNED)",
+    "SET sql_mode=DEFAULT",
+    "SELECT CAST(2 AS UNSIGNED)-3",
+    "CREATE TABLE prices(amount DECIMAL(48,6))",
+    "INSERT INTO prices VALUES(123456789012345678901234567890.445000),(-123456789012345678901234567890.445000)",
+    "SELECT ROUND(amount,2),TRUNCATE(amount,2) FROM prices ORDER BY amount",
+    "DROP TABLE prices",
+  ],
+  53: [
+    "CREATE TABLE widgets(id INT PRIMARY KEY,label VARCHAR(255)) COMMENT='blue widgets'",
+    "SELECT TABLE_SCHEMA,TABLE_NAME,TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='tenant_b' AND TABLE_NAME='widgets'",
+    "CREATE VIEW widget_names AS SELECT label FROM widgets",
+    "SELECT TABLE_NAME,TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='tenant_b' ORDER BY TABLE_NAME",
+    "DROP VIEW widget_names",
+    "DROP TABLE widgets",
+  ],
+  54: [
+    "SELECT @@lower_case_table_names",
+    "SELECT GET_LOCK('tenant_b',0)",
+    "SELECT GET_LOCK('tenant_b',0)",
+    "SELECT IS_FREE_LOCK('tenant_b')",
+    "SELECT RELEASE_LOCK('tenant_b')",
+    "SELECT IS_FREE_LOCK('tenant_b')",
+    "SELECT RELEASE_LOCK('tenant_b')",
+    "SELECT IS_FREE_LOCK('tenant_b')",
+    "SELECT RELEASE_LOCK('tenant_b')",
+    "SELECT DISTINCT BINARY t.TABLE_NAME AS n FROM information_schema.TABLES AS t JOIN information_schema.COLUMNS AS c ON BINARY t.TABLE_NAME=BINARY c.TABLE_NAME WHERE t.TABLE_SCHEMA='tenant_b' AND c.TABLE_SCHEMA='tenant_b' ORDER BY BINARY t.TABLE_NAME",
+    "DROP DATABASE tenant_b",
+  ],
 };
 for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
   const conn = await mysql.createConnection({
@@ -126,6 +213,14 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
           b = [e.errno ?? e.message, e.sqlState];
         }
         try {
+          // The embedded API exposes UTF-8 catalog identifiers as strings.
+          // Compare their bytes with mysql2's BINARY output.
+          if (
+            phase === "54" &&
+            sql.startsWith("SELECT DISTINCT BINARY") &&
+            Array.isArray(b[0])
+          )
+            b = b.map(([n]) => [Buffer.from(n)]);
           assert.deepEqual(b, a);
           matched++;
         } catch {

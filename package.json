@@ -1,12 +1,17 @@
 {
   "name": "mylite",
-  "version": "0.1.0-rc.4",
-  "private": true,
+  "version": "0.1.0-rc.5",
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",
   "exports": {
-    ".": "./index.mjs",
-    "./browser": "./browser.mjs"
+    ".": {
+      "types": "./index.d.mts",
+      "default": "./index.mjs"
+    },
+    "./browser": {
+      "types": "./browser.d.mts",
+      "default": "./browser.mjs"
+    }
   },
   "scripts": {
     "test": "node verify.mjs",
@@ -16,14 +21,40 @@
     "index.mjs",
     "browser.mjs",
     "bind.mjs",
-    "pkg",
-    "web",
+    "index.d.mts",
+    "browser.d.mts",
+    "pkg/mylite.js",
+    "pkg/mylite_bg.wasm",
+    "pkg/package.json",
+    "web/mylite.js",
+    "web/mylite_bg.wasm",
+    "web/package.json",
+    "web/mylite.d.ts",
     "THIRD-PARTY-NOTICES.txt",
-    "COMPATIBILITY.md",
     "SQL-DDL-KIT-LICENSE.txt",
+    "COMPATIBILITY.md",
     "GUIDE.md",
     "docs",
     "live-results.txt",
     "bench.mjs"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lior-Altarescu/mylite.git"
+  },
+  "homepage": "https://github.com/Lior-Altarescu/mylite#readme",
+  "bugs": "https://github.com/Lior-Altarescu/mylite/issues",
+  "keywords": [
+    "mysql",
+    "in-memory",
+    "wasm",
+    "testing",
+    "rust"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "tag": "next",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "types": "./index.d.mts"
 }

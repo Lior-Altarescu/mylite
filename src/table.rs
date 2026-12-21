@@ -1167,3 +1167,20 @@ impl Table {
         self.next = self.next.max(other.next);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Table {
+    pub(crate) fn temporal_type(&self, name: &str) -> Option<u8> {
+        match self
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))?
+            .kind
+        {
+            DataType::Date => Some(10),
+            DataType::Datetime(_) => Some(12),
+            DataType::Timestamp(..) => Some(7),
+            _ => None,
+        }
+    }
+}

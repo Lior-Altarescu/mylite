@@ -86,6 +86,17 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
     await run("INSERT INTO t(name,n) VALUES(?,?)", ["O'Brien", 12]);
     await run("INSERT INTO t(name,n) VALUES(?,?)", ["東京", null]);
     await run("SELECT * FROM t ORDER BY id");
+    for (const [client, dbName] of [
+      [ref, schema],
+      [local, "ddl_test"],
+    ]) {
+      const [rows] = await client.execute(
+        "SELECT DISTINCT BINARY t.TABLE_NAME AS n FROM information_schema.TABLES AS t JOIN information_schema.COLUMNS AS c ON BINARY c.TABLE_NAME=BINARY t.TABLE_NAME WHERE t.TABLE_SCHEMA=? AND c.TABLE_SCHEMA=?",
+        [dbName, dbName],
+      );
+      assert.deepEqual(rows, [{ n: Buffer.from("t") }]);
+    }
+    count++;
     for (const i of [1, 2, 3])
       await run("SELECT id,name,n FROM t WHERE id=?", [i]);
     await run("UPDATE t SET n=n+? WHERE id=?", [2, 1]);
@@ -130,6 +141,36 @@ for (const v of ["9.7.4", "26.7.0", "26.10.0"]) {
         client.execute("INSERT INTO t(name) VALUES(?)", ["東京"]),
         { errno: 1062, sqlState: "23000" },
       );
+    count++;
+    for (const [a, b] of [
+      [ref, remote],
+      [local, two],
+    ]) {
+      await a.query("BEGIN");
+      await b.query("BEGIN");
+      for (const c of [a, b])
+        assert.equal(
+          (await c.query("SELECT id FROM t WHERE id=1 FOR SHARE NOWAIT"))[0]
+            .length,
+          1,
+        );
+      await assert.rejects(
+        b.query("SELECT id FROM t WHERE id=1 FOR UPDATE NOWAIT"),
+        { errno: 3572, sqlState: "HY000" },
+      );
+      assert.equal(
+        (await b.query("SELECT id FROM t WHERE id=1 FOR UPDATE SKIP LOCKED"))[0]
+          .length,
+        0,
+      );
+      await a.query("ROLLBACK");
+      assert.equal(
+        (await b.query("SELECT id FROM t WHERE id=1 FOR UPDATE NOWAIT"))[0]
+          .length,
+        1,
+      );
+      await b.query("ROLLBACK");
+    }
     count++;
     async function cycle(a, b) {
       await a.query("BEGIN");

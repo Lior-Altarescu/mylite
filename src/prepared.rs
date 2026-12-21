@@ -201,3 +201,40 @@ impl Database {
             .map(|v| v.to_string())
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Database {
+    pub fn prepared_columns(&self, id: u32) -> Vec<(String, u8)> {
+        let Some(Plan {
+            cmd: Command::Sql(Statement::Query(q), _),
+            ..
+        }) = self.cache.plans.get(&id)
+        else {
+            return vec![];
+        };
+        let SetExpr::Select(s) = &*q.body else {
+            return vec![];
+        };
+        let table = match s.from.as_slice() {
+            [source] if source.joins.is_empty() => self
+                .resolve_table(&source.relation)
+                .ok()
+                .and_then(|(name, _)| self.tables.get(&name)),
+            _ => None,
+        };
+        let ty = |e: &Expr| match e {
+            Expr::Identifier(i) => table.and_then(|t| t.temporal_type(&i.value)).unwrap_or(253),
+            _ => 253,
+        };
+        s.projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::ExprWithAlias { alias, expr } => Some((alias.value.clone(), ty(expr))),
+                SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => Some((i.value.clone(), ty(e))),
+                SelectItem::UnnamedExpr(e) => Some((e.to_string(), ty(e))),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
+}

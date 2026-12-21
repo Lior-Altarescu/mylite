@@ -5,6 +5,7 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
 pub(crate) struct Options {
+    pub binary_fields: Vec<String>,
     pub partition: Vec<Token>,
     pub no_default: BTreeSet<String>,
     pub remove_partition: bool,
@@ -254,6 +255,37 @@ fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
         }
     } else {
         cleaned = tokens.to_vec();
+    }
+    // Catalog identifiers are already byte-ordered Text values. Accept
+    // MySQL's prefix BINARY only for qualified fields of catalog sources.
+    if cleaned.first().is_some_and(|t| word(t) == "SELECT")
+        && cleaned.iter().any(|t| word(t) == "BINARY")
+    {
+        let mut aliases = Vec::new();
+        for w in cleaned.windows(6) {
+            if matches!(word(&w[0]).as_str(), "FROM" | "JOIN")
+                && ident(&w[1]).is_ok_and(|n| n == "information_schema")
+                && w[2] == Token::Period
+                && word(&w[4]) == "AS"
+            {
+                aliases.push(ident(&w[5])?);
+            }
+        }
+        for i in (0..cleaned.len().saturating_sub(3)).rev() {
+            if word(&cleaned[i]) == "BINARY"
+                && cleaned[i + 2] == Token::Period
+                && ident(&cleaned[i + 1]).is_ok_and(|a| aliases.contains(&a))
+            {
+                if cleaned[..i].iter().all(|t| word(t) != "FROM") {
+                    if let Some([a, Token::Word(label)]) = cleaned.get(i + 4..i + 6) {
+                        if word(a) == "AS" {
+                            opts.binary_fields.push(label.value.clone());
+                        }
+                    }
+                }
+                cleaned.remove(i);
+            }
+        }
     }
     let mut parsed = Parser::new(&MySqlDialect {})
         .with_tokens(cleaned)

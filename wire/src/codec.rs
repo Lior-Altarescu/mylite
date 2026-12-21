@@ -157,14 +157,17 @@ pub fn error(s: &str) -> Vec<u8> {
     p
 }
 pub fn column(name: &str, ty: u8) -> Vec<u8> {
+    column_flags(name, ty, false)
+}
+fn column_flags(name: &str, ty: u8, bytes: bool) -> Vec<u8> {
     let mut p = vec![];
     for s in ["def", "", "", "", name, ""] {
         text(&mut p, s)
     }
     p.push(12);
-    p.extend([if ty == 253 { 45 } else { 63 }, 0]);
+    p.extend([if ty == 253 && !bytes { 45 } else { 63 }, 0]);
     p.extend(65535u32.to_le_bytes());
-    p.extend([ty, 0, 0, 0, 0, 0]);
+    p.extend([ty, if bytes { 128 } else { 0 }, 0, 0, 0, 0]);
     p
 }
 pub fn encode(v: Value, binary: bool, status: u16, warnings: u16) -> Result<Packets> {
@@ -214,8 +217,14 @@ pub fn encode(v: Value, binary: bool, status: u16, warnings: u16) -> Result<Pack
         if ty == 6 {
             ty = 253
         }
+        if let Some(code @ (7 | 10 | 12)) = v["column_types"][i].as_u64() {
+            ty = code as u8;
+        }
         types.push(ty);
-        packets.push(column(name, ty));
+        let bytes = v["binary_fields"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|f| f.as_str() == Some(*name)));
+        packets.push(column_flags(name, ty, bytes));
     }
     packets.push(eof(status));
     for r in rows {
@@ -232,6 +241,8 @@ pub fn encode(v: Value, binary: bool, status: u16, warnings: u16) -> Result<Pack
                 } else {
                     p.push(251)
                 }
+            } else if binary && matches!(types[i], 7 | 10 | 12) {
+                binary_date(&mut p, val.as_str().ok_or("invalid date")?)?;
             } else if binary && types[i] == 8 {
                 p.extend(val.as_i64().ok_or("invalid integer")?.to_le_bytes())
             } else if binary && types[i] == 5 {
@@ -246,4 +257,36 @@ pub fn encode(v: Value, binary: bool, status: u16, warnings: u16) -> Result<Pack
     }
     packets.push(eof(status));
     Ok(packets)
+}
+
+fn binary_date(out: &mut Vec<u8>, value: &str) -> Result<()> {
+    let (main, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let mut parts = main.split(['-', ':', ' ']);
+    let year: u16 = parts
+        .next()
+        .ok_or("missing year")?
+        .parse()
+        .map_err(|_| "invalid year")?;
+    let fields = parts
+        .map(|s| s.parse::<u8>().map_err(|_| "invalid date".to_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    if !matches!(fields.len(), 2 | 5) || fraction.len() > 6 {
+        return Err("invalid date".into());
+    }
+    out.push(if !fraction.is_empty() {
+        11
+    } else if fields.len() == 2 {
+        4
+    } else {
+        7
+    });
+    out.extend(year.to_le_bytes());
+    out.extend(fields);
+    if !fraction.is_empty() {
+        let micros: u32 = format!("{fraction:0<6}")
+            .parse()
+            .map_err(|_| "invalid microseconds")?;
+        out.extend(micros.to_le_bytes());
+    }
+    Ok(())
 }

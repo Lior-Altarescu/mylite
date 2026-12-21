@@ -14,6 +14,7 @@ struct Hub {
     revision: u64,
     ranges: Vec<(String, Term, Weak<u32>)>,
     locks: BTreeMap<Key, Weak<u32>>,
+    readers: BTreeMap<Key, Vec<Weak<u32>>>,
 }
 #[derive(Clone)]
 pub(super) struct Session {
@@ -47,12 +48,17 @@ impl Database {
                 revision: 0,
                 ranges: vec![],
                 locks: Default::default(),
+                readers: Default::default(),
             }));
             self.shared = Some(Session::fresh(hub.clone(), self.session_id));
             hub
         };
         let mut other = hub.borrow().committed.fork();
         other.selected = None;
+        other.advisory = std::cell::OnceCell::from(Advisory {
+            owner: Rc::new(()),
+            locks: self.advisory.get_or_init(Advisory::default).locks.clone(),
+        });
         other.catalog = None;
         other.connection_collation = None;
         other.manual_commit = false;
@@ -88,9 +94,7 @@ impl Database {
         let nowait = lock.nonblock == Some(NonBlock::Nowait);
         let skip = lock.nonblock == Some(NonBlock::SkipLocked);
         require(
-            lock.lock_type == LockType::Update
-                && lock.of.is_none()
-                && (skip || nowait || lock.nonblock.is_none()),
+            lock.of.is_none() && (skip || nowait || lock.nonblock.is_none()),
             "unsupported lock clause",
         )?;
         let SetExpr::Select(s) = &*q.body else {
@@ -113,6 +117,19 @@ impl Database {
                         && !owner.ptr_eq(&Rc::downgrade(&session.owner))
                     {
                         visible.remove_row(*id)?;
+                    }
+                }
+                if lock.lock_type == LockType::Update {
+                    let me = Rc::downgrade(&session.owner);
+                    for ((table, id), readers) in &hub.readers {
+                        if table == &name
+                            && visible.rows.get(id).is_some()
+                            && readers
+                                .iter()
+                                .any(|o| o.strong_count() > 0 && !o.ptr_eq(&me))
+                        {
+                            visible.remove_row(*id)?;
+                        }
                     }
                 }
                 self.tables.insert_mut(name.clone(), visible);
@@ -261,6 +278,7 @@ impl Database {
             }
         }
         collation::begin_statement(self.connection_collation);
+        numbers::begin_statement(self.mode.as_deref());
         temporal::begin_statement(self.zone.as_deref(), self.mode.as_deref());
         let locking = matches!(&c,Command::Sql(Statement::Query(q),_) if !q.locks.is_empty());
         if self.shared.is_none() && !locking {
@@ -302,6 +320,7 @@ impl Database {
                 }
             }
         }
+        let mut share = false;
         let mut nowait = false;
         let mut range = None;
         let original = if locking {
@@ -311,6 +330,7 @@ impl Database {
         };
         if let Command::Sql(Statement::Query(q), _) = &mut c {
             if locking {
+                share = q.locks[0].lock_type == LockType::Share;
                 (nowait, range) = draft.locking_read(q, args)?;
             }
         }
@@ -395,6 +415,10 @@ impl Database {
         }
         if let Some(s) = &mut draft.shared {
             let mut hub = s.hub.borrow_mut();
+            hub.readers.retain(|_, readers| {
+                readers.retain(|o| o.strong_count() > 0);
+                !readers.is_empty()
+            });
             hub.locks.retain(|_, owner| owner.strong_count() > 0);
             let owner = Rc::downgrade(&s.owner);
             hub.ranges.retain(|(_, _, o)| o.strong_count() > 0);
@@ -417,13 +441,21 @@ impl Database {
                 .touched
                 .iter()
                 .filter_map(|k| hub.locks.get(k))
+                .chain(
+                    draft
+                        .touched
+                        .iter()
+                        .filter(|_| !share)
+                        .filter_map(|k| hub.readers.get(k))
+                        .flatten(),
+                )
                 .find(|other| !other.ptr_eq(&owner))
             {
                 self.blocker = other.upgrade().map(|id| *id);
                 return Err(if nowait{"3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set"}else{"1205 HY000 Lock wait timeout exceeded"}.into());
             }
             require(
-                !ddl || (hub.locks.is_empty() && hub.ranges.is_empty()),
+                !ddl || (hub.locks.is_empty() && hub.readers.is_empty() && hub.ranges.is_empty()),
                 "1205 HY000 Lock wait timeout exceeded",
             )?;
             if allocating && active {
@@ -463,12 +495,79 @@ impl Database {
                     hub.ranges.push((name, filter, owner.clone()));
                 }
                 for k in &draft.touched {
-                    hub.locks.insert(k.clone(), owner.clone());
+                    if share {
+                        let readers = hub.readers.entry(k.clone()).or_default();
+                        if !readers.iter().any(|r| r.ptr_eq(&owner)) {
+                            readers.push(owner.clone());
+                        }
+                    } else {
+                        hub.locks.insert(k.clone(), owner.clone());
+                    }
                 }
             }
         }
         draft.touched.clear();
         *self = draft;
         Ok(result)
+    }
+}
+
+// Advisory locks survive transaction boundaries but belong to one connection.
+// The map holds weak references so disconnects release every acquisition.
+#[derive(Default, Clone)]
+pub(super) struct Advisory {
+    owner: Rc<()>,
+    locks: Rc<RefCell<BTreeMap<String, (Weak<()>, u32, u32)>>>,
+}
+impl Advisory {
+    pub(super) fn reset(&mut self) {
+        self.owner = Rc::new(());
+    }
+    pub(super) fn apply(&self, id: u32, function: &str, args: &[Cell]) -> Result<Cell> {
+        use Cell::*;
+        require(
+            args.len() == if function == "GET_LOCK" { 2 } else { 1 },
+            "1582 42000 Incorrect parameter count",
+        )?;
+        if args.contains(&Null) {
+            return Ok(Null);
+        }
+        let Text(name) = args[0].raw() else {
+            return Err("3579 HY000 Incorrect user-level lock name".into());
+        };
+        require(
+            !name.is_empty() && name.chars().count() <= 64,
+            "3579 HY000 Incorrect user-level lock name",
+        )?;
+        let mut locks = self.locks.borrow_mut();
+        locks.retain(|_, (owner, _, _)| owner.strong_count() > 0);
+        let key = name.to_lowercase();
+        let me = Rc::downgrade(&self.owner);
+        let Some((owner, holder, count)) = locks.get_mut(&key) else {
+            return Ok(match function {
+                "GET_LOCK" => {
+                    locks.insert(key, (me, id, 1));
+                    Num(1)
+                }
+                "IS_FREE_LOCK" => Num(1),
+                _ => Null,
+            });
+        };
+        Ok(match function {
+            "IS_FREE_LOCK" => Num(0),
+            "IS_USED_LOCK" => Num(*holder as i64),
+            _ if !owner.ptr_eq(&me) => Num(0),
+            "GET_LOCK" => {
+                *count = count.checked_add(1).ok_or("lock count overflow")?;
+                Num(1)
+            }
+            _ => {
+                *count -= 1;
+                if *count == 0 {
+                    locks.remove(&key);
+                }
+                Num(1)
+            }
+        })
     }
 }

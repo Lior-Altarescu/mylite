@@ -48,6 +48,7 @@ type Result<T> = std::result::Result<T, String>;
 #[derive(Default, Clone)]
 pub struct Database {
     blocker: Option<u32>,
+    advisory: std::cell::OnceCell<session::Advisory>,
     wire_columns: bool,
     manual_commit: bool,
     found_rows: bool,
@@ -243,8 +244,8 @@ impl Database {
         let (mut n, alias) = self.resolve_table(&t.relation)?;
         let mut filter = filter;
         if let Some(view) = self.views.get(&n) {
-            let (base, condition) = writable_view(view)?;
-            n = base;
+            let (base, condition) = writable_view(view, schema::parts(&n).0)?;
+            n = self.table_key(&base)?;
             if let Some(test) = condition {
                 filter = Some(if let Some(e) = filter {
                     Expr::BinaryOp {
@@ -437,8 +438,8 @@ impl Database {
                     .chain(
                         self.views
                             .iter()
-                            .filter(|_| self.schema() == schema::DEFAULT)
-                            .map(|(name, _)| (name.as_str(), "VIEW")),
+                            .filter(|(name, _)| self.schema() == schema::parts(name).0)
+                            .map(|(name, _)| (schema::parts(name).1, "VIEW")),
                     )
                     .collect::<std::collections::BTreeMap<_, _>>()
                     .into_iter()
@@ -462,7 +463,7 @@ impl Database {
                 columns,
                 ..
             } => {
-                let n = single(&name)?.value.clone();
+                let n = self.table_key(&name)?;
                 require(columns.is_empty(), "explicit view columns unsupported")?;
                 require(
                     !self.tables.contains_key(&n) && (or_replace || !self.views.contains_key(&n)),
@@ -480,7 +481,7 @@ impl Database {
                 ..
             } => {
                 for obj in names {
-                    let n = &single(&obj)?.value;
+                    let n = &self.table_key(&obj)?;
                     require(
                         if_exists || self.views.contains_key(n),
                         "1051 42S02 unknown view",
@@ -509,7 +510,7 @@ impl Database {
 
                 let n = self.table_key(&c.name)?;
                 if self.tables.contains_key(&n) {
-                    require(c.if_not_exists, "table exists")?;
+                    require(c.if_not_exists, "1050 42S01 table exists")?;
                 } else {
                     if c.temporary {
                         require(
@@ -617,7 +618,8 @@ impl Database {
             }
             Statement::Insert(mut i) => {
                 if let Some(view) = self.views.get(&self.table_key(&i.table_name)?) {
-                    i.table_name = ObjectName(vec![Ident::new(writable_view(view)?.0)]);
+                    i.table_name =
+                        writable_view(view, schema::parts(&self.table_key(&i.table_name)?).0)?.0;
                 }
                 if i.replace_into || i.on.is_some() {
                     let target = &self.table_key(&i.table_name)?;
@@ -663,7 +665,13 @@ impl Database {
                 self.modify(tables.pop().unwrap(), None, d.selection, args)
             }
             Statement::Call(f) => self.call_procedure(f, args, arrays),
-            Statement::Query(q) => self.select(&q, args, arrays),
+            Statement::Query(q) => {
+                let mut result = self.select(&q, args, arrays)?;
+                if self.wire_columns && !options.binary_fields.is_empty() {
+                    result["binary_fields"] = json!(options.binary_fields);
+                }
+                Ok(result)
+            }
             _ => Err("unsupported statement".into()),
         }
     }
@@ -724,6 +732,9 @@ impl Database {
         self.connect()
     }
     pub fn reset(&mut self) {
+        if let Some(locks) = self.advisory.get_mut() {
+            locks.reset()
+        }
         self.manual_commit = false;
         self.cache.reset();
         self.abort();
@@ -759,7 +770,7 @@ impl Database {
     }
 }
 
-fn writable_view(q: &Query) -> Result<(String, Option<Expr>)> {
+fn writable_view(q: &Query, db: &str) -> Result<(ObjectName, Option<Expr>)> {
     let SetExpr::Select(s) = &*q.body else {
         return Err("1288 HY000 view is not updatable".into());
     };
@@ -774,7 +785,15 @@ fn writable_view(q: &Query) -> Result<(String, Option<Expr>)> {
             && s.having.is_none(),
         "1288 HY000 view is not updatable",
     )?;
-    Ok((relation(&s.from[0].relation)?.0, s.selection.clone()))
+    relation(&s.from[0].relation)?;
+    let TableFactor::Table { name, .. } = &s.from[0].relation else {
+        return Err("1288 HY000 view is not updatable".into());
+    };
+    let mut base = name.clone();
+    if base.0.len() == 1 {
+        base.0.insert(0, Ident::new(db));
+    }
+    Ok((base, s.selection.clone()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -136,6 +136,8 @@ impl Database {
         self.transaction = None;
         match c {
             Command::Function(name, n, t) => {
+                require(!self.schema().is_empty(), "1046 3D000 No database selected")?;
+                let name = schema::key(self.schema(), &name);
                 require(
                     !self.routines.contains_key(&name),
                     "1304 42000 FUNCTION already exists",
@@ -143,6 +145,8 @@ impl Database {
                 self.routines.insert_mut(name, (n, t));
             }
             Command::DropFunction(name, optional) => {
+                require(!self.schema().is_empty(), "1046 3D000 No database selected")?;
+                let name = schema::key(self.schema(), &name);
                 require(
                     optional || self.routines.contains_key(&name),
                     "1305 42000 FUNCTION does not exist",
@@ -150,6 +154,10 @@ impl Database {
                 self.routines.remove_mut(&name);
             }
             Command::Trigger(name, t) => {
+                require(!self.schema().is_empty(), "1046 3D000 No database selected")?;
+                let name = schema::key(self.schema(), &name);
+                let mut t = t;
+                t.table = schema::key(self.schema(), &t.table);
                 require(
                     !self.triggers.contains_key(&name),
                     "1359 HY000 trigger already exists",
@@ -159,6 +167,8 @@ impl Database {
                 self.triggers.insert_mut(name, t);
             }
             Command::Remove(name, optional, true) => {
+                require(!self.schema().is_empty(), "1046 3D000 No database selected")?;
+                let name = schema::key(self.schema(), &name);
                 require(
                     optional || self.triggers.contains_key(&name),
                     "1360 HY000 trigger does not exist",
@@ -166,6 +176,8 @@ impl Database {
                 self.triggers.remove_mut(&name);
             }
             Command::Define(name, p) => {
+                require(!self.schema().is_empty(), "1046 3D000 No database selected")?;
+                let name = schema::key(self.schema(), &name);
                 require(
                     !self.procedures.contains_key(&name),
                     "1304 42000 PROCEDURE already exists",
@@ -173,6 +185,8 @@ impl Database {
                 self.procedures.insert_mut(name, p);
             }
             Command::Remove(name, optional, false) => {
+                require(!self.schema().is_empty(), "1046 3D000 No database selected")?;
+                let name = schema::key(self.schema(), &name);
                 require(
                     optional || self.procedures.contains_key(&name),
                     "1305 42000 PROCEDURE does not exist",
@@ -189,7 +203,10 @@ impl Database {
         args: &mut Args,
         arrays: bool,
     ) -> Result<Value> {
-        let name = single(&f.name)?.value.to_ascii_lowercase();
+        let mut routine = f.name.clone();
+        let local = table_name(&routine)?.value.to_ascii_lowercase();
+        routine.0.last_mut().unwrap().value = local;
+        let name = self.table_key(&routine)?;
         let p = self
             .procedures
             .get(&name)
@@ -228,7 +245,10 @@ impl Database {
             )?;
             values.push(v);
         }
-        let result = p.run(self, &mut values, arrays)?;
+        let previous = self.selected.replace(schema::parts(&name).0.to_owned());
+        let result = p.run(self, &mut values, arrays);
+        self.selected = previous;
+        let result = result?;
         for (i, name) in outputs {
             self.cache.set_user_value(name, internal_value(&values[i]));
         }
@@ -432,7 +452,10 @@ impl Database {
                             .ok_or_else(|| "missing trigger row".to_string())
                     })
                     .collect::<Result<Vec<_>>>()?;
-                self.statement((*body.clone(), Default::default()), &values, false)?;
+                let previous = self.selected.replace(schema::parts(&n).0.to_owned());
+                let fired = self.statement((*body.clone(), Default::default()), &values, false);
+                self.selected = previous;
+                fired?;
             }
         }
         self.firing.remove_mut(&n);

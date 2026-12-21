@@ -2,6 +2,21 @@ use super::*;
 use bigdecimal::{BigDecimal as Big, RoundingMode};
 use rust_decimal::prelude::ToPrimitive;
 use Cell::*;
+thread_local! {static SIGNED_DIFFERENCE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub(super) fn begin_statement(mode: Option<&str>) {
+    SIGNED_DIFFERENCE.set(mode.is_some_and(|m| m.contains("NO_UNSIGNED_SUBTRACTION")));
+}
+pub(super) fn unsigned_difference(a: &Cell, b: &Cell) -> Result<Cell> {
+    let result = Wide(a.big()? - b.big()?);
+    let (min, max) = if SIGNED_DIFFERENCE.get() {
+        (i64::MIN as i128, i64::MAX as i128)
+    } else {
+        (0, u64::MAX as i128)
+    };
+    result
+        .integer(min, max)
+        .map_err(|_| "1690 22003 BIGINT value is out of range".into())
+}
 impl Cell {
     pub(super) fn big(&self) -> Result<Big> {
         match self {

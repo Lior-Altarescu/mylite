@@ -193,9 +193,13 @@ SELECT o.id, s.qty FROM orders o
 JOIN warehouse.stock s ON o.sku = s.sku;
 ```
 
-The result is one order with seven units available. Dropping the selected database clears the selection. Use `USE ddl_test` to return to the default. Keep routines, views and triggers in a single database because their names and references lack full schema isolation.
+The result is one order with seven units available. Dropping the selected database clears the selection. Use `USE ddl_test` to return to the default. Views, procedures and triggers can reuse names across databases. A qualified CALL runs with the procedure’s database selected and restores the caller’s selection afterward. Test complex dependencies on MySQL.
 
 ## Shared sessions and stored objects
+
+Use `FOR SHARE` for a shared row lock. Within a transaction, another reader can acquire the same shared lock. A competing `FOR UPDATE NOWAIT` fails until the other reader releases it. Named locks acquired with `GET_LOCK(name, 0)` belong to the connection. Repeated acquisitions require matching releases. Commit and rollback preserve them. Reset or close releases them. Use a timeout of zero because positive waits are not implemented.
+
+The npm package exports `MyLite` from `mylite` and `initMyLite` from `mylite/browser`. TypeScript declarations describe object rows, array rows, prepared statements and SQL errors. The native socket executable is distributed separately.
 
 A session shares committed data with its parent. A fork has independent data. Both run in Rust, including in a browser.
 

@@ -2,6 +2,35 @@
 
 The target is the three newest MySQL release lines in [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). MyLite runs the same embedded Rust engine for all three profiles. Full MySQL compatibility remains open.
 
+## Phases 49–54
+
+[SQL comparisons](next-live.mjs) ran on three fresh standalone MySQL installations. Each version used its own private Unix socket. The same Rust engine runs in the embedded package and the [optional server](wire). See [live output](live-results.txt) and [reproduction steps](#reproduce-the-release-checks).
+
+| Phase | 9.7.4 | 26.7.0 | 26.10.0 |
+| --- | ---: | ---: | ---: |
+| 49 · Same-name views, triggers, procedures and cross-schema calls | 28/28 | 28/28 | 28/28 |
+| 50 · Shared locking reads and upgrades | 5/5 | 5/5 | 5/5 |
+| 51 · Cursor parameters and GET DIAGNOSTICS CONDITION 1 | 13/13 | 13/13 | 13/13 |
+| 52 · Unsigned subtraction, SQL modes and 48-digit DECIMAL columns | 12/12 | 12/12 | 12/12 |
+| 53 · Table and view comments in the catalog | 6/6 | 6/6 | 6/6 |
+| 54 · Advisory lock lifetime, system variables and catalog joins | 11/11 | 11/11 | 11/11 |
+| **New SQL cases** | **75/75** | **75/75** | **75/75** |
+| [mysql2 checks](wire-live.mjs) | 51/51 | 51/51 | 51/51 |
+| [Generated statements](release-live.mjs) | 2,632/2,632 | 2,632/2,632 | 2,632/2,632 |
+| Upstream math statements | 37/37 | 37/37 | 37/37 |
+
+The generator compares a LEFT JOIN after each transaction. Seeds 0x25730, 1, 42 and 4294967295 yielded 661, 655, 659 and 657 statements. The pinned math selection now extends through line 173. The runner checks large integer strings exactly. The embedded catalog test compares UTF-8 bytes for BINARY identifiers. The wire test checks Buffer results directly.
+
+The [ORM suite](integration/orm.mjs) uses disposable databases. It runs Prisma migrate deploy twice with one migration, TypeORM synchronization on a new table, Drizzle replay with two history entries and Sequelize association access in both directions. Other checks cover 36 native Rust tests, Node, Chromium and sql-ddl-kit. [Benchmark results](docs/benchmarks.md) include the earlier candidate on the same host.
+
+### Remaining gaps in rc.5
+
+- The default application schema is reserved. Shared temporary tables, stored object dependencies and permission checks remain incomplete.
+- FOR SHARE supports single-table reads. Predicate locks approximate InnoDB range boundaries. Contended GET_LOCK returns immediately even for a positive timeout. Embedded calls run synchronously.
+- Cursor results are materialized at OPEN. Local values and output variables are integer-oriented. Nested handlers, additional diagnostics fields, multiple result sets and error recovery remain incomplete.
+- Named time zones, full Unicode collation weights, numeric coercion and SQL modes still have gaps. Unsigned subtraction support covers unsigned casts and large unsigned values.
+- The wire implementation infers some types from values. Prepared metadata for expressions, wildcard queries and temporal columns in joins is incomplete. Migration coverage excludes shadow databases, arbitrary migration histories and the full upstream suite.
+
 ## Phases 43–48
 
 The rc.4 run used fresh standalone Linux servers with networking disabled. The [SQL runner](next-live.mjs) compares result rows, affected counts and selected errors by number and SQLSTATE. The [recorded results](live-results.txt) include previous suites. The older sections below describe their respective release candidates.

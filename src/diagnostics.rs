@@ -17,6 +17,7 @@ impl Database {
                 let requested = s.to_ascii_uppercase();
                 let modes: Vec<_> = requested.split(',').filter(|x| !x.is_empty()).collect();
                 let valid = [
+                    "NO_UNSIGNED_SUBTRACTION",
                     "NO_AUTO_VALUE_ON_ZERO",
                     "STRICT_TRANS_TABLES",
                     "STRICT_ALL_TABLES",

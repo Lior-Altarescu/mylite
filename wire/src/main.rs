@@ -67,13 +67,20 @@ impl Client {
                 self.types.insert(id, vec![]);
                 let mut p = vec![0];
                 p.extend(id.to_le_bytes());
-                p.extend([0, 0]);
+                let cols = self.db.prepared_columns(id);
+                p.extend((cols.len() as u16).to_le_bytes());
                 p.extend((n as u16).to_le_bytes());
                 p.extend([0; 3]);
                 let mut packets = vec![p];
                 if n > 0 {
                     for _ in 0..n {
                         packets.push(column("?", 253))
+                    }
+                    packets.push(eof(self.status()));
+                }
+                if !cols.is_empty() {
+                    for (col, ty) in cols {
+                        packets.push(column(&col, ty))
                     }
                     packets.push(eof(self.status()));
                 }
@@ -116,7 +123,16 @@ impl Client {
                         });
                     }
                 }
-                self.db.execute_prepared(id, &args, false)?
+                let mut result = self.db.execute_prepared(id, &args, false)?;
+                if result.get("columns").is_some() {
+                    result["column_types"] = json!(self
+                        .db
+                        .prepared_columns(id)
+                        .iter()
+                        .map(|(_, ty)| ty)
+                        .collect::<Vec<_>>());
+                }
+                result
             }
             _ => return Err("1047 08S01 Unknown command".into()),
         };

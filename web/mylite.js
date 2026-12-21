@@ -381,7 +381,7 @@ async function __wbg_load(module, imports) {
 function __wbg_get_imports() {
     const imports = {};
     imports.wbg = {};
-    imports.wbg.__wbg_now_f9814c6924373cd0 = function() {
+    imports.wbg.__wbg_now_1e74bf93b9866310 = function() {
         const ret = Date.now();
         return ret;
     };

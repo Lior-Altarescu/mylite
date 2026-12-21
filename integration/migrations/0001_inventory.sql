@@ -1,0 +1,1 @@
+ALTER TABLE inventory ADD reserved INT NOT NULL DEFAULT 0;
