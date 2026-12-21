@@ -1,0 +1,212 @@
+# MyLite compatibility report
+
+The target is the three newest MySQL release lines in [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). MyLite runs the same embedded Rust engine for all three profiles. Full MySQL compatibility remains open.
+
+## Phases 25–30
+
+The release candidate passed the following comparisons against **each** of MySQL 9.7.4, 26.7.0 and 26.10.0. [Live output](live-results.txt) includes repeated runs on the three profiles. These counts describe a finite suite. They do not establish a percentage of the MySQL specification.
+
+| Phase | Evidence and scope |
+| --- | --- |
+| 25 | All four ORM clients completed insert, read, update, read back and delete on a two-column model. Tested with Drizzle 0.45.4, TypeORM 0.3.31, Sequelize 6.37.8 and Prisma 6.19.0. The earlier 19 mysql2 protocol checks also passed. |
+| 26 | 17 diagnostics checks and 9 DDL statements passed. The seven earlier rejection probes now compare error number and SQLSTATE, including the duplicate referential action syntax error. Text truncation in relaxed mode reports warning 1265 and SHOW WARNINGS returns the row numbers. |
+| 27 | 6 version and system variable queries passed. The standalone servers report an update suffix of .0 for 9.7 and 26.10. Older image fixtures recorded .1. The 26.7 profile rejects both forms of the update version query. Reported platform variables describe the reference Linux builds. |
+| 28 | 17 deterministic SELECT statements passed from the first 41 lines of the pinned MySQL func_math.test. The harness excludes RAND, EXPLAIN and test directives. Numeric values use absolute tolerance 1e-10. Formatted strings and NULL are compared exactly. The full upstream suite remains open. |
+| 29 | 2,116 generated statements passed across seeds 0x25730, 1, 42 and 4294967295. Cases cover writes, NULL, duplicate keys, savepoints, rollbacks, commits and sorted reads. The harness compares rows, affected counts or error number and SQLSTATE. |
+| 30 | Integer conversion now avoids allocating arbitrary precision numbers for in-range integers. Simple reads borrow the table and writes without matching triggers skip the old table snapshot. See [performance measurements](README.md#performance). |
+
+The earlier 399, 84 and 106 comparison groups and 10,894 scalar values per profile also passed. The release verification included 21 Rust integration tests, Node regressions, sql-ddl-kit introspection and Chromium smoke tests. Historical sections below describe the results at those phases.
+
+**Remaining gaps** include multi-schema catalogs, SQL modes beyond the supported strict and relaxed subset, complete diagnostics, complex stored programs, collations, temporal coercion, InnoDB lock scheduling, full protocol metadata, ORM migrations and production server features. The socket reports the reference max_allowed_packet variable but enforces an 8 MiB request limit. Test these cases on real MySQL.
+
+### Reproduce the release checks
+
+Follow [the standalone setup](#reproduce-without-docker) first. In a clean checkout install the optional test clients and download the pinned external test in a temporary location. The harness validates its Git blob identifier. Use only disposable reference servers.
+
+```sh
+(cd integration && npm ci && ./node_modules/.bin/prisma generate)
+scratch=$(mktemp -d)
+curl -fsSL https://raw.githubusercontent.com/mysql/mysql-server/14f6f5119f993f74a8514352108d9337182d5be5/mysql-test/t/func_math.test -o "$scratch/func_math.test"
+export MYLITE_MATH_TEST="$scratch/func_math.test"
+export MYLITE_ORM_DIR="$PWD/integration"
+bash standalone.sh /path/to/mysql-installations /path/to/sql-ddl-kit "$MYLITE_ORM_DIR/node_modules/mysql2/promise.js"
+```
+
+Set SEED to a different unsigned 32-bit integer to rerun the generator. The client harness creates and drops a table named person in the disposable ddl_test database.
+
+## Phases 19–24
+
+The latest run used fresh standalone installations of all three releases over private Unix sockets. The SQL engine, statement cache, transaction handling and local protocol server are Rust. The JavaScript harness uses mysql2 to compare against the servers. No Docker runtime, server fallback or production MySQL data directory was used.
+
+| MySQL server | Earlier database checks | New database checks | New mysql2 wire checks | Scalar results |
+| --- | ---: | ---: | ---: | ---: |
+| 9.7.4 | 483/483 | 106/106 | 19/19 | 10,894/10,894 |
+| 26.7.0 | 483/483 | 106/106 | 19/19 | 10,894/10,894 |
+| 26.10.0 | 483/483 | 106/106 | 19/19 | 10,894/10,894 |
+
+The three profiles repeat the same cases. Most comparisons are individual scalar values from batched queries. Setup statements are included. These results cover the tested inputs only. The official command-line client from each distribution also connected, read the selected version, inserted two rows and returned a sum of 10. All 18 native Rust integration tests passed, along with the Node regression suite, Chromium checks and the 62 earlier mysql-wasm comparisons.
+
+[database-live.mjs](database-live.mjs) compares rows, DML affected counts, selected errors and successful execution. It explicitly disables the mysql2 IGNORE_SPACE client flag to match a default session. [wire-live.mjs](wire-live.mjs) compares two mysql2 connections to the native executable against two connections to each reference server. It checks repeated prepared execution, nullable and Unicode values, rollback, NOWAIT and a two-writer deadlock. The deadlock test compares one successful statement and one 1213/40001 error, allowing the victim to differ. See the [setup instructions](README.md#connect-a-mysql-driver) and [native regressions](tests/database.rs).
+
+| Phase | Added | Remaining differences |
+| --- | --- | --- |
+| 19 | CREATE TABLE LIKE, ALTER and standalone table rename, TRUNCATE, setting and dropping defaults | Single application schema, incomplete dependency rewrites and foreign-key restrictions, extended DDL and index combinations |
+| 20 | Integer RETURN functions in projections, sequential BEGIN/END procedure statements, BEFORE INSERT and UPDATE assignments, simple writable views | Compound control flow, error handlers, output parameters, complete trigger order, view column mapping and CHECK OPTION. A failing multi-step procedure can roll back earlier steps differently |
+| 21 | DESCRIBE, SHOW COLUMNS, selected variables, KEY_COLUMN_USAGE, column key and extra fields | Partial SHOW syntax, catalogs, privileges, default formatting, index and variable coverage |
+| 22 | Snapshot rebasing for disjoint writes, shared allocation counters, READ COMMITTED, REPEATABLE READ, SKIP LOCKED, socket lock waits and deadlock victim rollback | Snapshot timing, current reads, competing unique-key inserts, gap locks, lock queues, metadata locks and other isolation modes differ from InnoDB |
+| 23 | Per-session parsed statement handles, quoted placeholder handling, SQL PREPARE, EXECUTE USING and DEALLOCATE, browser and native APIs | Deferred validation, partial variable support, parameter and result metadata, automatic repreparation and cursor behavior |
+| 24 | Private Unix socket transport, handshake, query, ping, connection reset and a subset of binary prepared execution | No TCP, TLS or account management. Column types are inferred from results. Prepare replies give parameter counts without result-column descriptions. Multi-packet transfers, full diagnostics and client-specific behavior remain open |
+
+The new checks also revisit phases 13–18. They cover qualified correlations in subquery predicates, LAG, LEAD, running and partition aggregates, mixed numeric comparisons, decimal division, fixed UTC offsets, explicit COLLATE, wildcard JSON paths, simple JSON_TABLE, JSON_ARRAY_APPEND, JSON_MERGE_PATCH, BETWEEN, TRUNCATE and additional string and numeric functions. Complex expressions, full MySQL Unicode weights, named time zones and nested JSON_TABLE remain unsupported.
+
+## Phases 13–18
+
+All six iterations changed the Rust engine. The comparison tools use separate standalone servers on private Unix sockets. MyLite and its tests in this run used no Docker. The native library, Node build and browser build share the SQL implementation. MySQL and mysql2 are reference-test dependencies only.
+
+| Reference server | Earlier live checks | New SQL statements | Generated scalar values |
+| --- | ---: | ---: | ---: |
+| MySQL 9.7.4 | 399/399 | 84/84 | 10,894/10,894 |
+| MySQL 26.7.0 | 399/399 | 84/84 | 10,894/10,894 |
+| MySQL 26.10.0 | 399/399 | 84/84 | 10,894/10,894 |
+
+These are focused results. They cannot predict the percentage of applications or arbitrary SQL that will behave identically. The same cases ran against each release. The version profiles still share most behavior.
+
+- [phase-live.mjs](phase-live.mjs) compares successful SELECT rows with mysql2 including JS types, affected row counts for writes and DDL, and errno plus SQLSTATE for the rejected statements. The driver returns dates as strings and preserves large integers. The suite includes setup statements. It does not compare warnings, execution plans or protocol metadata.
+- [scalar-matrix.mjs](scalar-matrix.mjs) compares individual returned values in 227 batched SELECT statements per release. It covers 4,896 calendar results, 3,870 integer arithmetic and equality results, 1,680 Unicode and string results and 448 JSON extraction and type results. The matrix exercises repeatable inputs. It is not a random fuzzer.
+- [native-live.mjs](native-live.mjs) retains the 399 earlier checks described below. Seven of the 106 constraint probes per version still matched rejection through a parser or unsupported-feature error. Only the acceptance decision was scored on those probes.
+- Twelve integration tests passed in the native release build, including six [phase regressions](tests/phases.rs). Node offline tests, the kit compatibility suite, a Chromium smoke test across all profiles and 62 separate mysql-wasm comparisons also passed.
+
+### Implemented scope and known gaps
+
+| Phase | Implemented and exercised | Still open |
+| --- | --- | --- |
+| 13 | CTEs including simple recursive UNIONs, derived tables, uncorrelated scalar, EXISTS and IN subqueries, UNION ALL and deduplication, aggregate HAVING, DISTINCT aggregates, ROW_NUMBER, RANK and DENSE_RANK | General correlations and lateral queries, arbitrary recursive plans, full set-operation coercion, window frames, additional analytic functions and complex grouping |
+| 14 | Signed and unsigned integer widths through BIGINT, DECIMAL storage up to 65 digits with scale up to 30, selected casts, wide arithmetic and aggregates, range errors | General coercion, floating-point extremes, complete decimal expression precision and overflow rules, wide auto-increment sequences, warnings |
+| 15 | DATE, TIME, DATETIME and TIMESTAMP validation, fractional precision, calendar arithmetic, formatting, UTC clock functions and timestamp defaults | Named time zones, permissive dates and SQL modes, ON UPDATE timestamps, full formatting and interval grammar. The shared clock has millisecond resolution |
+| 16 | Case and accent folding, selected binary and legacy padding behavior, LIKE, unique keys, filters and grouping, collation metadata and foreign-key checks | MySQL weight tables, language-specific sorting, coercibility, full charset conversion, mixed collations and grapheme edge cases |
+| 17 | JSON columns, validation, constructors, extraction, arrows, type, length, depth, keys, containment, set, insert, replace and remove operations | Recursive paths and nested JSON_TABLE, binary JSON ordering, exact numeric and formatting semantics, all mutation edge cases |
+| 18 | Common conditional, numeric and string functions including NULL propagation, Unicode slicing, concatenation, padding, modulo and rounding | The full function catalog, implicit argument conversions, error and warning parity, regular expressions and locale-specific cases |
+
+The combined regression run exposed duplicate COLLATE handling, incompatible foreign key collations, JSON columns on MEMORY tables and CEIL/FLOOR parsing. The final run includes the fixes. Use the [standalone instructions](#reproduce-without-docker) to rerun the comparison scripts.
+
+## Cycles 7–12
+
+The final run started three standalone MySQL installations in private temporary directories using Unix sockets with networking disabled. Each test used a fresh random schema. MyLite ran locally as Rust compiled to WebAssembly. The reference servers and mysql2 were used only by the test harness. No Docker process or fallback database was involved.
+
+| Reference release | Live checks passed | Mismatches |
+| --- | ---: | ---: |
+| MySQL 9.7.4 | 399/399 | 0 |
+| MySQL 26.7.0 | 399/399 | 0 |
+| MySQL 26.10.0 | 399/399 | 0 |
+
+The 399 checks per release consist of 58 checks for the six cycles, eight table-change checks, 207 strict DDL cases, the constraint parent table and 106 constraint probes, two commerce batches and 17 negative partition or spatial cases. Setup statements count as checks when the harness compares successful execution. Each commerce batch compares all returned rows, including totals and precision and scale metadata. The strict DDL and constraint probes compare acceptance only. A rejection can match because MyLite lacks syntax support. The negative partition and spatial checks compare both errno and SQLSTATE. MyLite also rejected a duplicate audit key with 1062 and left both tables unchanged.
+
+| Cycle | Rust changes | Scope of the live probes |
+| --- | --- | --- |
+| 7 | DISTINCT and pagination | Duplicate values, NULL, ordering, zero limit, offset and both bound forms |
+| 8 | Read-only views | Nested reads, current values, DROP and selected catalog fields |
+| 9 | Stored procedures | No arguments, integer inputs, CALL, updates and ROUTINES |
+| 10 | AFTER triggers | INSERT, UPDATE, DELETE, OLD, NEW, rollback, a failed multi-row write and TRIGGERS |
+| 11 | Cartesian point functions | Coordinates, text, type, SRID 0, equality, distance, filtering and NULL |
+| 12 | Shared sessions | Uncommitted reads from another session, conflicting and disjoint locking reads, error 3572/HY000, rollback and commit visibility |
+
+The Rust integration suite passed all six tests. Node regression tests, Chromium smoke tests and 62 earlier mysql-wasm comparison statements also passed. The 1,197 live checks repeat the same scenarios across releases. This measures agreement on the tested cases only.
+
+### Reproduce without Docker
+
+Use Linux as a non-root user with Rust, Node, GNU timeout and mysql2 installed. The script builds the wire binary with Cargo. Extract the standalone MySQL distributions into three directories named 9.7.4, 26.7.0 and 26.10.0 under one root. Each directory must contain bin/mysql and bin/mysqld. Supply the sql-ddl-kit revision above and mysql2/promise.js. The third argument defaults to the kit checkout's node_modules/mysql2/promise.js. Keep TMPDIR short enough for Unix socket paths.
+
+```sh
+cargo test --release --locked
+sh build.sh
+node verify.mjs /path/to/sql-ddl-kit
+bash standalone.sh /path/to/mysql-installations /path/to/sql-ddl-kit /path/to/mysql2/promise.js
+```
+
+The runner creates and removes its own temporary servers. For memory-backed reference files on Linux, set TMPDIR to /dev/shm if it has enough free space. See README.md for the build toolchain and session examples.
+
+## Cycles 4–6
+
+All four previously failing statements from [table-changes-live.js](https://github.com/Lior-Altarescu/sql-ddl-kit/blob/4006ff6/packages/core/test/table-changes-live.js) now execute in the embedded engine. MyLite passed the focused comparisons below. They cover selected behaviors and do not establish complete server or SQL compatibility.
+
+| Embedded engine check | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
+| --- | ---: | ---: | ---: |
+| Original table-change sequence | 5/5 | 5/5 | 5/5 |
+| Partition and spatial errors matching errno and SQLSTATE | 17/17 | 17/17 | 17/17 |
+| Seeded strict DDL accept or reject | 207/207 | 207/207 | 207/207 |
+| Decimal totals and precision/scale, original SQL | 32/32 | 32/32 | 32/32 |
+| Decimal totals and precision/scale, regenerated SQL | 32/32 | 32/32 | 32/32 |
+| Advanced migration, original and regenerated | Passed | Passed | Passed |
+| Partition catalog, routing probes and SHOW CREATE replay | Passed | Passed | Passed |
+
+The same inputs run on each release. The original and regenerated commerce cases cover the same 32 schemas. An acceptance match alone gives no assurance of matching expression values or error reasons. For the 17 invalid probes both the number and SQLSTATE were compared. Message text may differ.
+
+### Cycle 4 — table changes
+
+Implemented combined default character set, collation and MODIFY, hash partition changes, POINT declarations, spatial index validation and catalog entries, DROP INDEX, REMOVE PARTITIONING and online DDL modifiers. Tests verify retained data and old branch state after ALTER, failed conversions, partition selection, spatial SHOW CREATE replay, index type and column collation. The embedded engine parses supported ALGORITHM and LOCK modifiers while using its own atomic table rebuild.
+
+### Cycle 5 — partitioning
+
+Implemented integer hash and linear key routing, range and list bounds, multi-column list keys, dates, YEAR functions and hash subpartitions. The real servers produced the expected catalog rows and error codes in migration-reference.json. MyLite routed the fixture rows and reproduced those catalog rows before and after schema replay. The engine filters persistent rows on reads. There are no separate physical partition files.
+
+### Cycle 6 — migrations and data behavior
+
+Added column position changes, index renames, composite index changes, constraint removal, TABLE_CONSTRAINTS metadata and integer LINEAR KEY hashing. Tests compare the server assignments of 13 signed INT values across 2, 5 and 8 buckets. The advanced migration compares column order, ledger index membership and remaining foreign-key/check names. Additional tests exercise generated expressions, defaults, decimal sums and averages. Commerce batches use ddl_test in place of the kit's two database names, with one fresh instance per batch.
+
+The optional server.mjs backend was separately tested with real MySQL. The tests created and queried a view, trigger and procedure, checked visibility through a second connection, observed NOWAIT error 3572 on a locked row and rolled back. Those historical adapter runs were excluded from cycle 6 native counts. The new native suite independently covers this scenario.
+
+## Earlier verification
+
+| Real reference server | Constraint and storage outcomes | Generated definitions accepted by MyLite | Core mysql.sql and extended data exercise | Kit catalog round trip |
+| --- | ---: | ---: | --- | --- |
+| MySQL 9.7.4 | 106/106 | 38/38 | Passed | Passed |
+| MySQL 26.7.0 | 106/106 | 38/38 | Passed | Passed |
+| MySQL 26.10.0 | 106/106 | 38/38 | Passed | Passed |
+
+Each row covers the same suite on a different server. The 318 comparisons cover 106 distinct cases. The 38 replays are the accepted subset. For each version, 68 statements were expected to reject. Ten of those MyLite rejections mention a parser error or unsupported feature. Matching rejection does not establish that the reason or error number agrees. These tests do not measure overall MySQL compatibility.
+
+The reference runner launched isolated Docker containers with no external network and a temporary memory-backed data directory. It ran the original six-statement MySQL fixture, exercised decimal calculations and cascading deletion, then compared the actual table inventory after the constraint probes with the kit's expected inventory. The results are in reference.json. The native comparison uses those observations as test data. The engine has no runtime dependency on that file, Docker or mysql-wasm.
+
+## First three implementation cycles
+
+1. **DDL and integrity.** The core fixture passed with generated tax values and cascading deletion. Initial constraint agreement was 77/106 per version. Implemented ALTER ADD, RENAME and DROP COLUMN, ADD CONSTRAINT, DROP TABLE, fixed-point DECIMAL up to 28 digits, unsigned integer range checks within i64, ENUM, generated columns, CHECK and foreign keys. Parent mutations support restriction, cascading and SET NULL. DDL rebuilds validate existing rows before publication.
+2. **Indexes and storage validation.** The 29 mismatches led to index prefix and expression support, invisible columns, index-width checks, row-format rules, reserved names, engine-specific checks and additional type declarations. This brought agreement to 106/106. Physical storage remains MyLite's persistent in-memory trees. MyISAM, MEMORY and InnoDB settings influence selected checks only.
+3. **Profiles and introspection.** VERSION() and @@version report the selected reference version. VERSION_WITH_UPDATE() reports 9.7.4.1 or 26.10.0.1 and is unavailable in the 26.7 profile, as observed on the servers. These are limited behavioral profiles. The kit's normalized DDL exposed a CHARSET spelling difference that now round-trips. Each profile passed empty-schema capture and two-table capture, re-import and recapture with one foreign key and the renamed column preserved. Each also accepted the kit's generated SQL for every accepted constraint case.
+
+Native regression checks cover failed DDL, branching, unique indexes across ALTER, invisible columns, unique prefix collisions, cascade rollback and SET NULL. The existing three Rust integration tests, Node tests, local live-client check and Chromium smoke test passed. A separate 62-statement comparison used mysql-wasm 0.4.0 on MySQL 9.7 only.
+
+## Reproduce
+
+First build a separate checkout of sql-ddl-kit at revision 4006ff6 with npm ci and npm run build:kit. From this MyLite directory run the following.
+
+```sh
+node ddl.test.mjs
+node compatibility.mjs /path/to/sql-ddl-kit
+```
+
+The first command uses only the bundled files. The second also uses the kit's actual constraint cases, generator, parser and introspection code. To refresh reference.json using the three locally available Docker tags, run the following before the compatibility check. Each container is removed after its run.
+
+```sh
+node reference.mjs /path/to/sql-ddl-kit
+```
+
+## Running the new checks
+
+Run from the MyLite directory. The first command uses recorded observations without Docker. The second adds the built kit checkout. To refresh results, the remaining commands require the three local Docker tags. The server test also uses the optional mysql2 driver and Unix socket setup documented in README.md.
+
+```sh
+node verify.mjs
+node verify.mjs /path/to/sql-ddl-kit
+node migration-reference.mjs /path/to/sql-ddl-kit
+node server.test.mjs /path/to/sql-ddl-kit
+node verify.mjs /path/to/sql-ddl-kit
+```
+
+The migration runner uses the upstream live scripts for table changes, partitions, constraints, strict expressions and commerce. Two small test-only preload hooks record the actual CLI fixture inputs and responses for strict and commerce comparisons. The server test runs the kit's original and generated advanced migration and captures the catalog and bucket results. Source fixtures from sql-ddl-kit are covered by the included SQL-DDL-KIT-LICENSE.txt.
+
+## Additional gaps in the embedded engine
+
+1. See the phases 19–24 table for stored object, session and transport limits. Views materialize on reads. Wildcard expansion across schema changes can differ from MySQL. The engine remains in memory.
+2. See the phases 13–18 table for expression, data type, charset, JSON and temporal limits. Binary semantics and arbitrary SQL modes remain incomplete.
+3. Spatial support covers POINT values and index metadata using ordinary persistent keys. R-trees, nonzero SRIDs and the full family of geometry functions are outside the current scope. Partition support covers the documented shapes. Arbitrary expressions, complete KEY encoding, partition maintenance and optimizer pruning remain open.
+4. Catalog support covers selected columns in a single schema. The kit inventory adapter translates a specific metadata query. Some ALTER combinations and extended definitions are unsupported. Native error mappings are partial. The full server test matrix is still needed before relying on MyLite for production migrations.

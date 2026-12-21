@@ -1,0 +1,14 @@
+{
+  "name": "orm",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "@prisma/client": "^6.19.0",
+    "drizzle-orm": "^0.45.4",
+    "mysql2": "^3.27.0",
+    "prisma": "^6.19.0",
+    "reflect-metadata": "^0.2.2",
+    "sequelize": "^6.37.8",
+    "typeorm": "^0.3.31"
+  }
+}

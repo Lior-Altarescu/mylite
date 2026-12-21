@@ -1,0 +1,323 @@
+// sqlparser's MySQL grammar omits index prefixes, expression indexes,
+// INVISIBLE columns and ROW_FORMAT. Keep those attributes alongside the AST.
+use super::*;
+use sqlparser::tokenizer::{Token, Tokenizer};
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Clone, Default)]
+pub(crate) struct Options {
+    pub partition: Vec<Token>,
+    pub no_default: BTreeSet<String>,
+    pub remove_partition: bool,
+    pub charset: Option<String>,
+    pub collation: Option<String>,
+    pub drop_index: Option<String>,
+    pub rename_index: Option<(String, String)>,
+    pub drop_constraint: Option<(String, String)>,
+    pub spatial: bool,
+    pub compact: bool,
+    pub relaxed: bool,
+    pub invisible: BTreeSet<String>,
+    pub prefixes: BTreeMap<(String, String), u64>,
+    pub expressions: Vec<Expr>,
+    pub original: Option<String>,
+}
+pub(crate) fn word(t: &Token) -> String {
+    match t {
+        Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
+        _ => String::new(),
+    }
+}
+pub(crate) fn ident(t: &Token) -> Result<String> {
+    if let Token::Word(w) = t {
+        Ok(w.value.to_ascii_lowercase())
+    } else {
+        Err("expected identifier".into())
+    }
+}
+pub(crate) fn closing(tokens: &[Token], start: usize) -> Result<usize> {
+    let mut depth = 0;
+    for (i, t) in tokens.iter().enumerate().skip(start) {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("unclosed parentheses".into())
+}
+fn item(tokens: &[Token], opts: &mut Options, out: &mut Vec<Token>) -> Result<()> {
+    let mut depth = 0i32;
+    let mut seen = false;
+    for t in tokens {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ if depth == 0 && word(t) == "COLLATE" => {
+                require(!seen, "duplicate COLLATE")?;
+                seen = true
+            }
+            _ => {}
+        }
+    }
+    let first = tokens.first().ok_or("empty table element")?;
+    if !matches!(word(first).as_str(), "KEY" | "INDEX" | "UNIQUE" | "PRIMARY") {
+        if tokens.len() > 2 && word(tokens.last().unwrap()) == "INVISIBLE" {
+            opts.invisible.insert(ident(first)?);
+            out.extend_from_slice(&tokens[..tokens.len() - 1]);
+        } else {
+            out.extend_from_slice(tokens)
+        }
+        return Ok(());
+    }
+    let open = tokens
+        .iter()
+        .position(|t| *t == Token::LParen)
+        .ok_or("missing index fields")?;
+    let close = closing(tokens, open)?;
+    let body = &tokens[open + 1..close];
+    if body.first() == Some(&Token::LParen) && closing(body, 0)? == body.len() - 1 {
+        require(
+            matches!(word(first).as_str(), "KEY" | "INDEX") && close + 1 == tokens.len(),
+            "unsupported expression index",
+        )?;
+        let mut parser = Parser::new(&MySqlDialect {}).with_tokens(body.to_vec());
+        let expr = parser.parse_expr().map_err(|e| e.to_string())?;
+        require(
+            parser.peek_token().token == Token::EOF,
+            "trailing expression tokens",
+        )?;
+        opts.expressions.push(expr);
+        return Ok(());
+    }
+    out.extend_from_slice(&tokens[..=open]);
+    let key = if word(first) == "PRIMARY" {
+        "primary".into()
+    } else if matches!(word(&tokens[open - 1]).as_str(), "KEY" | "INDEX" | "UNIQUE") {
+        ident(body.first().ok_or("missing field")?)?
+    } else {
+        ident(&tokens[open - 1])?
+    };
+    let mut pos = 0;
+    while pos < body.len() {
+        if let [name, Token::LParen, Token::Number(size, _), Token::RParen, ..] = &body[pos..] {
+            opts.prefixes.insert(
+                (key.clone(), ident(name)?),
+                size.parse().map_err(|_| "invalid prefix")?,
+            );
+            out.push(name.clone());
+            pos += 4;
+        } else {
+            out.push(body[pos].clone());
+            pos += 1;
+        }
+    }
+    out.extend_from_slice(&tokens[close..]);
+    Ok(())
+}
+
+fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
+    if let [rename, table, n, to, target] = tokens {
+        if word(rename) == "RENAME" && word(table) == "TABLE" && word(to) == "TO" {
+            return extended(&[
+                Token::make_keyword("ALTER"),
+                table.clone(),
+                n.clone(),
+                rename.clone(),
+                to.clone(),
+                target.clone(),
+            ]);
+        }
+    }
+    if let [a, b, c, d, e, f, g] = tokens {
+        if [a, b, c, d, e].map(word) == ["SET", "SESSION", "TRANSACTION", "ISOLATION", "LEVEL"] {
+            let isolation = format!("{}-{}", word(f), word(g));
+            require(
+                matches!(isolation.as_str(), "READ-COMMITTED" | "REPEATABLE-READ"),
+                "unsupported isolation level",
+            )?;
+            return extended(&[
+                Token::make_keyword("SET"),
+                Token::make_keyword("transaction_isolation"),
+                Token::Eq,
+                Token::SingleQuotedString(isolation),
+            ]);
+        }
+    }
+    let mut opts = Options::default();
+    let mut normalized = tokens.to_vec();
+    if let Some(stmt) = crate::online::normalize(&mut normalized, &mut opts)? {
+        return Ok((stmt, opts));
+    }
+    let tokens = normalized.as_slice();
+    let mut cleaned = Vec::new();
+    if tokens.len() > 2
+        && word(&tokens[0]) == "CREATE"
+        && word(&tokens[1]) == "TABLE"
+        && tokens.contains(&Token::LParen)
+    {
+        let open = tokens
+            .iter()
+            .position(|t| *t == Token::LParen)
+            .ok_or("missing columns")?;
+        let close = closing(tokens, open)?;
+        cleaned.extend_from_slice(&tokens[..=open]);
+        let mut start = open + 1;
+        let mut i = start;
+        while i <= close {
+            if tokens[i] == Token::LParen {
+                i = closing(tokens, i)?;
+            }
+            if tokens[i] == Token::Comma || i == close {
+                let mut part = vec![];
+                let mut element = Vec::new();
+                for (offset, token) in tokens[start..i].iter().enumerate() {
+                    if offset > 0 && word(token) == "CHARSET" {
+                        element
+                            .extend([Token::make_keyword("CHARACTER"), Token::make_keyword("SET")]);
+                    } else {
+                        element.push(token.clone());
+                    }
+                }
+                item(&element, &mut opts, &mut part)?;
+                if !part.is_empty() {
+                    if cleaned.len() > open + 1 {
+                        cleaned.push(Token::Comma);
+                    }
+                    cleaned.extend(part);
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        cleaned.push(Token::RParen);
+        let mut preserve = cleaned != tokens[..=close];
+        let mut tail = &tokens[close + 1..];
+        while let Some(t) = tail.first() {
+            if word(t) == "CHARSET" && cleaned.last().is_none_or(|v| word(v) != "DEFAULT") {
+                cleaned.push(Token::make_keyword("DEFAULT"));
+            }
+            if word(t) == "ROW_FORMAT" {
+                preserve = true;
+                tail = &tail[1..];
+                if tail.first() == Some(&Token::Eq) {
+                    tail = &tail[1..];
+                }
+                opts.compact = match word(tail.first().ok_or("missing row format")?).as_str() {
+                    "COMPACT" | "REDUNDANT" => true,
+                    "DYNAMIC" | "DEFAULT" => false,
+                    _ => return Err("unknown row format".into()),
+                };
+            } else {
+                cleaned.push(t.clone());
+            }
+            tail = &tail[1..];
+        }
+        if preserve {
+            opts.original = Some(
+                tokens
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+    } else {
+        cleaned = tokens.to_vec();
+    }
+    let mut parsed = Parser::new(&MySqlDialect {})
+        .with_tokens(cleaned)
+        .parse_statements()
+        .map_err(|e| format!("1064 42000 {e}"))?;
+    require(parsed.len() == 1, "expected one statement")?;
+    Ok((parsed.pop().unwrap(), opts))
+}
+
+pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
+    let upper = sql.to_ascii_uppercase();
+    if ![
+        "WARNINGS",
+        "PREPARE",
+        "EXECUTE",
+        "SET @",
+        "PARTITION",
+        "TRIGGER",
+        "PROCEDURE",
+        "FUNCTION",
+        "COLLATE",
+    ]
+    .iter()
+    .any(|k| upper.contains(k))
+    {
+        if let Ok(stmts) = Parser::parse_sql(&MySqlDialect {}, sql) {
+            return Ok(stmts
+                .into_iter()
+                .map(|s| program::Command::Sql(s, Options::default()))
+                .collect());
+        }
+    }
+    let mut tokens = Tokenizer::new(&MySqlDialect {}, sql)
+        .tokenize()
+        .map_err(|e| e.to_string())?;
+    for token in &mut tokens {
+        match token {
+            Token::Overlap => *token = Token::make_keyword("AND"),
+            Token::ExclamationMark => *token = Token::make_keyword("NOT"),
+            _ => {}
+        }
+    }
+    tokens.retain(|t| !matches!(t, Token::Whitespace(_)));
+    let mut start = 0;
+    let mut parts = vec![];
+    let mut block = false;
+    for (i, t) in tokens.iter().enumerate() {
+        if i >= start + 2
+            && word(&tokens[start]) == "CREATE"
+            && word(&tokens[start + 1]) == "PROCEDURE"
+        {
+            if word(t) == "BEGIN" {
+                block = true
+            }
+            if word(t) == "END" && tokens[i - 1] == Token::SemiColon {
+                block = false
+            }
+        }
+        if *t == Token::SemiColon && !block {
+            parts.push(&tokens[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&tokens[start..]);
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(|t| {
+            if t.len() == 2 && word(&t[0]) == "SHOW" && word(&t[1]) == "WARNINGS" {
+                return Ok(program::Command::Warnings);
+            }
+            if let Some(c) = prepared::parse(t)? {
+                return Ok(program::Command::Control(c));
+            }
+            match program::parse(t)? {
+                Some(c) => Ok(c),
+                None => extended(t).map(|(s, o)| program::Command::Sql(s, o)),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn comma_bounds(sql: &str) -> Result<bool> {
+    let tokens = Tokenizer::new(&MySqlDialect {}, sql)
+        .tokenize()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_) | Token::SemiColon))
+        .collect::<Vec<_>>();
+    Ok(
+        matches!(tokens.as_slice(),[..,limit,Token::Placeholder(_),Token::Comma,Token::Placeholder(_)] if word(limit)=="LIMIT"),
+    )
+}

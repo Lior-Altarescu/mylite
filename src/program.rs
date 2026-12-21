@@ -1,0 +1,477 @@
+use super::*;
+use sqlparser::tokenizer::Token;
+use syntax::{ident, word};
+
+#[derive(Clone)]
+pub(crate) enum Command {
+    Warnings,
+    Control(prepared::Control),
+    Sql(Statement, syntax::Options),
+    Define(String, Program),
+    Function(String, usize, Term),
+    DropFunction(String, bool),
+    Trigger(String, Trigger),
+    Remove(String, bool, bool),
+}
+#[derive(Clone)]
+pub(crate) struct Program {
+    body: Vec<(Statement, usize)>,
+    params: Vec<String>,
+    bindings: Vec<usize>,
+}
+pub(crate) fn parse(tokens: &[Token]) -> Result<Option<Command>> {
+    let [action, kind, rest @ ..] = tokens else {
+        return Ok(None);
+    };
+    let trigger = word(kind) == "TRIGGER";
+    let function = word(kind) == "FUNCTION";
+    if !function && !trigger && word(kind) != "PROCEDURE" {
+        return Ok(None);
+    }
+    if word(action) == "DROP" {
+        let (n, optional) = match rest {
+            [n] => (n, false),
+            [i, e, n] if word(i) == "IF" && word(e) == "EXISTS" => (n, true),
+            _ => return Err("invalid DROP".into()),
+        };
+        if function {
+            return Ok(Some(Command::DropFunction(ident(n)?, optional)));
+        }
+        return Ok(Some(Command::Remove(ident(n)?, optional, trigger)));
+    }
+    if word(action) != "CREATE" {
+        return Ok(None);
+    }
+    let [n, tail @ ..] = rest else {
+        return Err("expected routine name".into());
+    };
+    let mut params = vec![];
+    if trigger {
+        return trigger_definition(n, tail).map(Some);
+    }
+    require(
+        tail.first() == Some(&Token::LParen),
+        "expected parameter list",
+    )?;
+    let end = syntax::closing(tail, 0)?;
+    if end > 1 {
+        for p in tail[1..end].split(|t| *t == Token::Comma) {
+            let p = if p.first().is_some_and(|t| word(t) == "IN") {
+                &p[1..]
+            } else {
+                p
+            };
+            let [name, ty] = p else {
+                return Err("expected IN name INT".into());
+            };
+            require(
+                matches!(word(ty).as_str(), "INT" | "INTEGER" | "BIGINT"),
+                "expected integer parameter",
+            )?;
+            let name = ident(name)?;
+            require(!params.contains(&name), "duplicate parameter")?;
+            params.push(name);
+        }
+    }
+    let mut body = tail[end + 1..].to_vec();
+    if function {
+        let [returns, ty, rest @ ..] = body.as_slice() else {
+            return Err("expected RETURNS INT".into());
+        };
+        require(
+            word(returns) == "RETURNS" && word(ty) == "INT",
+            "expected RETURNS INT",
+        )?;
+        let rest = if rest.first().is_some_and(|t| word(t) == "DETERMINISTIC") {
+            &rest[1..]
+        } else {
+            rest
+        };
+        require(
+            rest.first().is_some_and(|t| word(t) == "RETURN"),
+            "expected RETURN",
+        )?;
+        let mut parser = Parser::new(&MySqlDialect {}).with_tokens(rest[1..].to_vec());
+        let e = parser.parse_expr().map_err(|e| e.to_string())?;
+        require(
+            parser.peek_token().token == Token::EOF,
+            "trailing function tokens",
+        )?;
+        let scope = params.iter().map(|p| (String::new(), p.clone())).collect();
+        return Ok(Some(Command::Function(
+            ident(n)?,
+            params.len(),
+            Term::bind(&e, &scope, &mut [].iter())?,
+        )));
+    }
+    let mut bindings = vec![];
+    for token in &mut body {
+        require(
+            !matches!(token, Token::Placeholder(_)),
+            "routine placeholders unsupported",
+        )?;
+        if let Some(i) = params
+            .iter()
+            .position(|n| word(token).eq_ignore_ascii_case(n))
+        {
+            bindings.push(i);
+            *token = Token::Placeholder("?".into());
+        }
+    }
+    let compound = body.first().is_some_and(|t| word(t) == "BEGIN")
+        && body.last().is_some_and(|t| word(t) == "END");
+    if compound {
+        body.remove(0);
+        body.pop();
+    }
+    let counts: Vec<_> = body
+        .split(|t| *t == Token::SemiColon)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.iter()
+                .filter(|t| matches!(t, Token::Placeholder(_)))
+                .count()
+        })
+        .collect();
+    let parsed = Parser::new(&MySqlDialect {})
+        .with_tokens(body)
+        .parse_statements()
+        .map_err(|e| e.to_string())?;
+    require(
+        !parsed.is_empty()
+            && parsed.len() == counts.len()
+            && parsed.iter().all(|s| {
+                matches!(
+                    s,
+                    Statement::Update { .. }
+                        | Statement::Insert(_)
+                        | Statement::Delete(_)
+                        | Statement::Query(_)
+                )
+            }),
+        "expected routine statements",
+    )?;
+    Ok(Some(Command::Define(
+        ident(n)?,
+        Program {
+            body: parsed.into_iter().zip(counts).collect(),
+            params,
+            bindings,
+        },
+    )))
+}
+impl Database {
+    pub(crate) fn local_command(
+        &mut self,
+        c: Command,
+        args: &[Value],
+        arrays: bool,
+    ) -> Result<Value> {
+        if let Command::Sql(s, o) = c {
+            return self.statement((s, o), args, arrays);
+        }
+        require(
+            args.is_empty() && self.catalog.is_none(),
+            "invalid routine context",
+        )?;
+        self.transaction = None;
+        match c {
+            Command::Function(name, n, t) => {
+                require(
+                    !self.routines.contains_key(&name),
+                    "1304 42000 FUNCTION already exists",
+                )?;
+                self.routines.insert_mut(name, (n, t));
+            }
+            Command::DropFunction(name, optional) => {
+                require(
+                    optional || self.routines.contains_key(&name),
+                    "1305 42000 FUNCTION does not exist",
+                )?;
+                self.routines.remove_mut(&name);
+            }
+            Command::Trigger(name, t) => {
+                require(
+                    !self.triggers.contains_key(&name),
+                    "1359 HY000 trigger already exists",
+                )?;
+                t.bind(self.table(&t.table)?)?;
+                t.assignment(self.table(&t.table)?)?;
+                self.triggers.insert_mut(name, t);
+            }
+            Command::Remove(name, optional, true) => {
+                require(
+                    optional || self.triggers.contains_key(&name),
+                    "1360 HY000 trigger does not exist",
+                )?;
+                self.triggers.remove_mut(&name);
+            }
+            Command::Define(name, p) => {
+                require(
+                    !self.procedures.contains_key(&name),
+                    "1304 42000 PROCEDURE already exists",
+                )?;
+                self.procedures.insert_mut(name, p);
+            }
+            Command::Remove(name, optional, false) => {
+                require(
+                    optional || self.procedures.contains_key(&name),
+                    "1305 42000 PROCEDURE does not exist",
+                )?;
+                self.procedures.remove_mut(&name);
+            }
+            _ => return Err("unsupported program".into()),
+        }
+        Ok(json!({"affectedRows":0}))
+    }
+    pub(crate) fn call_procedure(
+        &mut self,
+        f: Function,
+        args: &mut Args,
+        arrays: bool,
+    ) -> Result<Value> {
+        let name = single(&f.name)?.value.to_ascii_lowercase();
+        let p = self
+            .procedures
+            .get(&name)
+            .ok_or("1305 42000 PROCEDURE does not exist")?;
+        let FunctionArguments::List(list) = f.args else {
+            return Err("expected CALL arguments".into());
+        };
+        require(
+            list.args.len() == p.params.len(),
+            "1318 42000 incorrect number of arguments",
+        )?;
+        let mut values = vec![];
+        for arg in list.args {
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else {
+                return Err("expected input value".into());
+            };
+            let v = Term::bind(&e, &vec![], args)?.eval(&[])?;
+            require(
+                matches!(v, Cell::Num(_) | Cell::Null),
+                "expected integer input",
+            )?;
+            values.push(internal_value(&v));
+        }
+        let params: Vec<_> = p.bindings.iter().map(|&i| values[i].clone()).collect();
+        let mut cursor = 0;
+        let mut result = Value::Null;
+        for (stmt, len) in p.body.clone() {
+            result = self.statement(
+                (stmt, Default::default()),
+                &params[cursor..cursor + len],
+                arrays,
+            )?;
+            cursor += len;
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Trigger {
+    pub table: String,
+    pub event: String,
+    body: Option<Box<Statement>>,
+    pub before: Option<(String, Expr)>,
+    fields: Vec<(bool, String)>,
+}
+fn trigger_definition(name: &Token, tokens: &[Token]) -> Result<Command> {
+    let [timing, event, on, Token::Word(table), each_for, each, row, tail @ ..] = tokens else {
+        return Err("invalid trigger".into());
+    };
+    let event = word(event);
+    require(
+        matches!(word(timing).as_str(), "AFTER" | "BEFORE")
+            && matches!(event.as_str(), "UPDATE" | "INSERT" | "DELETE")
+            && word(on) == "ON"
+            && word(each_for) == "FOR"
+            && word(each) == "EACH"
+            && word(row) == "ROW",
+        "expected AFTER trigger FOR EACH ROW",
+    )?;
+    if word(timing) == "BEFORE" {
+        let [set, new, Token::Period, target, Token::Eq, expr @ ..] = tail else {
+            return Err("expected SET NEW.column".into());
+        };
+        require(
+            event != "DELETE" && word(set) == "SET" && word(new) == "NEW",
+            "invalid trigger assignment",
+        )?;
+        let mut tokens = expr.to_vec();
+        for i in 1..tokens.len() {
+            if tokens[i] == Token::Period && matches!(word(&tokens[i - 1]).as_str(), "NEW" | "OLD")
+            {
+                tokens[i - 1] = Token::make_keyword(&word(&tokens[i - 1]));
+            }
+        }
+        let mut parser = Parser::new(&MySqlDialect {}).with_tokens(tokens);
+        let e = parser.parse_expr().map_err(|e| e.to_string())?;
+        require(
+            parser.peek_token().token == Token::EOF,
+            "trailing trigger tokens",
+        )?;
+        return Ok(Command::Trigger(
+            ident(name)?,
+            Trigger {
+                table: table.value.clone(),
+                event,
+                body: None,
+                before: Some((ident(target)?, e)),
+                fields: vec![],
+            },
+        ));
+    }
+    let mut fields = vec![];
+    let mut body = vec![];
+    let mut rest = tail;
+    while !rest.is_empty() {
+        if let [owner, Token::Period, col, more @ ..] = rest {
+            let source = word(owner);
+            if source == "OLD" || source == "NEW" {
+                require(
+                    !(source == "OLD" && event == "INSERT" || source == "NEW" && event == "DELETE"),
+                    "invalid trigger reference",
+                )?;
+                fields.push((source == "OLD", ident(col)?));
+                body.push(Token::Placeholder("?".into()));
+                rest = more;
+                continue;
+            }
+        }
+        require(
+            !matches!(rest[0], Token::Placeholder(_)),
+            "unexpected trigger placeholder",
+        )?;
+        body.push(rest[0].clone());
+        rest = &rest[1..];
+    }
+    let mut stmts = Parser::new(&MySqlDialect {})
+        .with_tokens(body)
+        .parse_statements()
+        .map_err(|e| e.to_string())?;
+    require(
+        matches!(
+            stmts.as_slice(),
+            [Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)]
+        ),
+        "expected one trigger write",
+    )?;
+    Ok(Command::Trigger(
+        ident(name)?,
+        Trigger {
+            table: table.value.clone(),
+            event,
+            body: Some(Box::new(stmts.remove(0))),
+            before: None,
+            fields,
+        },
+    ))
+}
+impl Trigger {
+    fn assignment(&self, t: &Table) -> Result<Option<(usize, Term)>> {
+        let Some((name, e)) = &self.before else {
+            return Ok(None);
+        };
+        let mut scope = t.scope("NEW");
+        let i = col(&scope, &Expr::Identifier(Ident::new(name)))?;
+        if self.event == "UPDATE" {
+            scope.extend(t.scope("OLD"));
+        }
+        Ok(Some((i, Term::bind(e, &scope, &mut [].iter())?)))
+    }
+
+    fn bind(&self, t: &Table) -> Result<Vec<(bool, usize)>> {
+        let scope = t.scope("");
+        self.fields
+            .iter()
+            .map(|(old, name)| Ok((*old, col(&scope, &Expr::Identifier(Ident::new(name)))?)))
+            .collect()
+    }
+}
+impl Database {
+    pub(crate) fn write_rows(
+        &mut self,
+        n: String,
+        event: &str,
+        f: impl FnOnce(
+            &mut Table,
+            &mut Vec<u64>,
+            &[(usize, Term)],
+            &mut diagnostics::Diagnostics,
+        ) -> Result<Value>,
+    ) -> Result<Value> {
+        require(
+            !self.firing.contains(&n),
+            "1442 HY000 trigger cannot modify invoking table",
+        )?;
+        let mut ids = vec![];
+        let mut d = diagnostics::Diagnostics {
+            relaxed: self.relaxed,
+            ..Default::default()
+        };
+        if !self
+            .triggers
+            .iter()
+            .any(|(_, tr)| tr.table == n && tr.event == event)
+        {
+            let result = self.edit(n.clone(), |t| f(t, &mut ids, &[], &mut d))?;
+            self.warnings = d.messages;
+            if self.shared.is_some() {
+                self.touched
+                    .extend(ids.into_iter().map(|id| (n.clone(), id)));
+            }
+            return Ok(result);
+        }
+        let old = self.table(&n)?.clone();
+        let mut before = vec![];
+        for (_, tr) in self
+            .triggers
+            .iter()
+            .filter(|(_, t)| t.table == n && t.event == event)
+        {
+            if let Some(a) = tr.assignment(&old)? {
+                before.push(a)
+            }
+        }
+        let result = self.edit(n.clone(), |t| f(t, &mut ids, &before, &mut d))?;
+        self.warnings = d.messages;
+        if self.shared.is_some() {
+            self.touched.extend(ids.iter().map(|id| (n.clone(), *id)));
+        }
+        let new = self.table(&n)?.clone();
+        let triggers = self.triggers.clone();
+        self.firing.insert_mut(n.clone());
+        for (_, trigger) in triggers
+            .iter()
+            .filter(|(_, t)| t.table == n && t.event == event)
+        {
+            let Some(body) = &trigger.body else { continue };
+            let fields = trigger.bind(&new)?;
+            for id in &ids {
+                let values = fields
+                    .iter()
+                    .map(|&(before, i)| {
+                        let t = if before { &old } else { &new };
+                        t.rows
+                            .get(id)
+                            .map(|r| internal_value(&r[i]))
+                            .ok_or_else(|| "missing trigger row".to_string())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.statement((*body.clone(), Default::default()), &values, false)?;
+            }
+        }
+        self.firing.remove_mut(&n);
+        Ok(result)
+    }
+}
+
+// Internal parameters never cross the JavaScript numeric boundary.
+fn internal_value(cell: &Cell) -> Value {
+    match cell {
+        Cell::Num(n) => json!(n),
+        _ => cell.json(),
+    }
+}

@@ -1,0 +1,15 @@
+/target/
+/wire/target/
+node_modules/
+.env
+.env.*
+*.pem
+*.crt
+*.p12
+*.key
+*.sock
+*.log
+*.tgz
+*.tar.gz
+.npmrc
+.DS_Store

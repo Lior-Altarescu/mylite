@@ -1,0 +1,45 @@
+26.7.0 399 live comparisons passed
+9.7.4 399 live comparisons passed
+26.10.0 399 live comparisons passed
+9.7.4 84 / 84
+26.10.0 84 / 84
+26.7.0 84 / 84
+9.7.4 10894 / 10894 scalar values matched
+26.7.0 10894 / 10894 scalar values matched
+26.10.0 10894 / 10894 scalar values matched
+26.7.0 106 database checks passed
+9.7.4 106 database checks passed
+26.10.0 106 database checks passed
+9.7.4 19 mysql2 wire comparisons passed
+26.7.0 19 mysql2 wire comparisons passed
+26.10.0 19 mysql2 wire comparisons passed
+9.7.4 diagnostics 17 passed 0 failed
+9.7.4 profile 6 passed 0 failed
+9.7.4 ddl 9 passed 0 failed
+9.7.4 math 17 passed 0 failed
+9.7.4 fuzz 532 passed 0 failed
+26.7.0 diagnostics 17 passed 0 failed
+26.7.0 profile 6 passed 0 failed
+26.7.0 ddl 9 passed 0 failed
+26.7.0 math 17 passed 0 failed
+26.7.0 fuzz 532 passed 0 failed
+26.10.0 diagnostics 17 passed 0 failed
+26.10.0 profile 6 passed 0 failed
+26.10.0 ddl 9 passed 0 failed
+26.10.0 math 17 passed 0 failed
+26.10.0 fuzz 532 passed 0 failed
+9.7.4 [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ]
+26.7.0 [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ]
+26.10.0 [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ] [ 'drizzle', 'typeorm', 'sequelize', 'prisma' ]
+Additional seed 1
+9.7.4 fuzz 526 passed 0 failed
+26.7.0 fuzz 526 passed 0 failed
+26.10.0 fuzz 526 passed 0 failed
+Additional seed 42
+9.7.4 fuzz 530 passed 0 failed
+26.7.0 fuzz 530 passed 0 failed
+26.10.0 fuzz 530 passed 0 failed
+Additional seed 4294967295
+9.7.4 fuzz 528 passed 0 failed
+26.7.0 fuzz 528 passed 0 failed
+26.10.0 fuzz 528 passed 0 failed

@@ -1,0 +1,326 @@
+// Interleaved sessions on a single native thread or Wasm instance.
+// Readers retain persistent snapshots. A revision check prevents a writer
+// from publishing a stale snapshot over another session's committed changes.
+use super::*;
+use program::Command;
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    rc::{Rc, Weak},
+};
+type Key = (String, u64);
+struct Hub {
+    committed: Database,
+    revision: u64,
+    locks: BTreeMap<Key, Weak<u32>>,
+}
+#[derive(Clone)]
+pub(super) struct Session {
+    hub: Rc<RefCell<Hub>>,
+    owner: Rc<u32>,
+    revision: u64,
+    dirty: bool,
+}
+impl Session {
+    fn fresh(hub: Rc<RefCell<Hub>>, id: u32) -> Self {
+        let revision = hub.borrow().revision;
+        Self {
+            hub,
+            owner: Rc::new(id),
+            revision,
+            dirty: false,
+        }
+    }
+}
+impl Database {
+    pub(super) fn connect(&mut self) -> Result<Self> {
+        require(
+            self.transaction.is_none() && self.temporary.is_empty(),
+            "connect outside transactions and temporary tables",
+        )?;
+        let hub = if let Some(s) = &self.shared {
+            s.hub.clone()
+        } else {
+            let hub = Rc::new(RefCell::new(Hub {
+                committed: self.fork(),
+                revision: 0,
+                locks: Default::default(),
+            }));
+            self.shared = Some(Session::fresh(hub.clone(), self.session_id));
+            hub
+        };
+        let mut other = hub.borrow().committed.fork();
+        other.catalog = None;
+        other.zone = None;
+        other.read_committed = false;
+        other.relaxed = false;
+        other.mode = None;
+        other.shared = Some(Session::fresh(hub, other.session_id));
+        Ok(other)
+    }
+    pub(super) fn refresh(&mut self) {
+        if let Some(s) = &mut self.shared {
+            let hub = s.hub.borrow();
+            self.tables = hub.committed.tables.clone();
+            self.views = hub.committed.views.clone();
+            self.routines = hub.committed.routines.clone();
+            self.procedures = hub.committed.procedures.clone();
+            self.triggers = hub.committed.triggers.clone();
+            s.revision = hub.revision;
+            s.dirty = false;
+            s.owner = Rc::new(self.session_id);
+        }
+    }
+    fn locking_read(&mut self, q: &mut Query, args: &[Value]) -> Result<bool> {
+        let [lock] = q.locks.as_slice() else {
+            return Err("expected one lock".into());
+        };
+        let nowait = lock.nonblock == Some(NonBlock::Nowait);
+        let skip = lock.nonblock == Some(NonBlock::SkipLocked);
+        require(
+            lock.lock_type == LockType::Update
+                && lock.of.is_none()
+                && (skip || nowait || lock.nonblock.is_none())
+                && q.limit.is_none()
+                && q.offset.is_none(),
+            "unsupported lock clause",
+        )?;
+        let SetExpr::Select(s) = &*q.body else {
+            return Err("expected SELECT".into());
+        };
+        require(
+            s.from.len() == 1
+                && s.from[0].joins.is_empty()
+                && s.projection.iter().all(|i| !i.to_string().contains('?')),
+            "expected single table locking read",
+        )?;
+        let (name, alias) = relation(&s.from[0].relation)?;
+        if skip {
+            if let Some(session) = &self.shared {
+                let hub = session.hub.borrow();
+                let mut visible = self.table(&name)?.clone();
+                for ((table, id), owner) in &hub.locks {
+                    if table == &name
+                        && owner.strong_count() > 0
+                        && !owner.ptr_eq(&Rc::downgrade(&session.owner))
+                    {
+                        visible.remove_row(*id)?;
+                    }
+                }
+                self.tables.insert_mut(name.clone(), visible);
+            }
+        }
+        let t = self.table(&name)?;
+        let filter = predicate(s.selection.as_ref(), &t.scope(&alias), &mut args.iter())?;
+        self.touched.extend(
+            t.matching(&filter)?
+                .into_iter()
+                .map(|id| (name.clone(), id)),
+        );
+        q.locks.clear();
+        Ok(nowait)
+    }
+    pub(super) fn command(&mut self, c: Command, args: &[Value], arrays: bool) -> Result<Value> {
+        self.blocker = None;
+        if matches!(c, Command::Warnings) {
+            require(args.is_empty(), "unused parameters")?;
+            return Ok(self.show_warnings(arrays));
+        }
+        if matches!(&c, Command::Sql(Statement::Query(_), _)) && !self.warnings.is_empty() {
+            let result = self.execute_command(c, args, arrays);
+            self.warnings.clear();
+            return result;
+        }
+        self.warnings.clear();
+        self.execute_command(c, args, arrays)
+    }
+    fn execute_command(&mut self, mut c: Command, args: &[Value], arrays: bool) -> Result<Value> {
+        if let Command::Control(control) = c {
+            return self.prepared_control(control, args, arrays);
+        }
+        temporal::begin_statement(self.zone.as_deref());
+        let locking = matches!(&c,Command::Sql(Statement::Query(q),_) if !q.locks.is_empty());
+        if self.shared.is_none() && !locking {
+            return self.local_command(c, args, arrays);
+        }
+        let mut draft = self.clone();
+        let active = draft.transaction.is_some();
+        if !active {
+            draft.refresh()
+        }
+        let finishing = matches!(&c, Command::Sql(Statement::Commit { .. }, _));
+        let aborting = matches!(
+            &c,
+            Command::Sql(
+                Statement::Rollback {
+                    savepoint: None,
+                    ..
+                },
+                _
+            )
+        );
+        if active && !aborting && (draft.read_committed || finishing) {
+            if let Some(session) = &draft.shared {
+                let hub = session.hub.borrow();
+                if session.revision != hub.revision {
+                    draft
+                        .transaction
+                        .as_mut()
+                        .unwrap()
+                        .rebase(&mut draft.tables, &hub.committed.tables)?;
+                    draft.views = hub.committed.views.clone();
+                    draft.triggers = hub.committed.triggers.clone();
+                    draft.procedures = hub.committed.procedures.clone();
+                    draft.routines = hub.committed.routines.clone();
+                    let revision = hub.revision;
+                    drop(hub);
+                    draft.shared.as_mut().unwrap().revision = revision;
+                    draft.references(self, false)?;
+                }
+            }
+        }
+        let mut nowait = false;
+        let original = if locking {
+            Some(draft.tables.clone())
+        } else {
+            None
+        };
+        if let Command::Sql(Statement::Query(q), _) = &mut c {
+            if locking {
+                nowait = draft.locking_read(q, args)?;
+            }
+        }
+        use Statement::*;
+        let ddl = !matches!(
+            &c,
+            Command::Sql(
+                Query(_)
+                    | Use(_)
+                    | ExplainTable { .. }
+                    | ShowColumns { .. }
+                    | ShowVariables { .. }
+                    | ShowTables { .. }
+                    | ShowCreate { .. }
+                    | SetVariable { .. }
+                    | Insert(_)
+                    | Update { .. }
+                    | Delete(_)
+                    | Call(_)
+                    | StartTransaction { .. }
+                    | Commit { .. }
+                    | Rollback { .. }
+                    | Savepoint { .. }
+                    | ReleaseSavepoint { .. },
+                _
+            )
+        );
+        let rollback = matches!(
+            &c,
+            Command::Sql(
+                Rollback {
+                    savepoint: None,
+                    ..
+                },
+                _
+            )
+        );
+        let boundary = matches!(
+            &c,
+            Command::Sql(
+                Commit { .. }
+                    | Rollback {
+                        savepoint: None,
+                        ..
+                    }
+                    | StartTransaction { .. },
+                _
+            )
+        );
+        if draft.shared.is_some() {
+            require(
+                !matches!(&c,Command::Sql(CreateTable(t),_) if t.temporary),
+                "shared temporary tables unsupported",
+            )?;
+            require(
+                !active || !(ddl || matches!(&c, Command::Sql(StartTransaction { .. }, _))),
+                "commit before shared DDL or BEGIN",
+            )?;
+        }
+        // Share allocation counters even when transactions keep different read snapshots.
+        let allocating = matches!(
+            c,
+            Command::Sql(Insert(_) | Update { .. } | Delete(_) | Call(_), _)
+        );
+        if allocating && active {
+            if let Some(session) = &draft.shared {
+                let hub = session.hub.borrow();
+                for (name, table) in hub.committed.tables.iter() {
+                    if let Some(t) = draft.tables.get_mut(name) {
+                        t.reserve_from(table)
+                    }
+                }
+            }
+        }
+        let result = draft.local_command(c, args, arrays)?;
+        if let Some(original) = original {
+            draft.tables = original;
+        }
+        if let Some(s) = &mut draft.shared {
+            let mut hub = s.hub.borrow_mut();
+            hub.locks.retain(|_, owner| owner.strong_count() > 0);
+            let owner = Rc::downgrade(&s.owner);
+            if let Some(other) = draft
+                .touched
+                .iter()
+                .filter_map(|k| hub.locks.get(k))
+                .find(|other| !other.ptr_eq(&owner))
+            {
+                self.blocker = other.upgrade().map(|id| *id);
+                return Err(if nowait{"3572 HY000 Statement aborted because lock(s) could not be acquired immediately and NOWAIT is set"}else{"1205 HY000 Lock wait timeout exceeded"}.into());
+            }
+            require(
+                !ddl || hub.locks.is_empty(),
+                "1205 HY000 Lock wait timeout exceeded",
+            )?;
+            if allocating && active {
+                for (name, _) in &draft.touched {
+                    if let (Some(committed), Some(local)) =
+                        (hub.committed.tables.get_mut(name), draft.tables.get(name))
+                    {
+                        committed.reserve_from(local)
+                    }
+                }
+            }
+            if !locking && !draft.touched.is_empty() || ddl {
+                s.dirty = true
+            }
+            if !rollback && (locking || (s.dirty && boundary)) {
+                require(
+                    hub.revision == s.revision,
+                    "1213 40001 stale transaction snapshot, retry transaction",
+                )?;
+            }
+            if !active && draft.transaction.is_none() || boundary {
+                if s.dirty && !rollback {
+                    let mut next = hub.committed.fork();
+                    next.tables = draft.tables.clone();
+                    next.views = draft.views.clone();
+                    next.routines = draft.routines.clone();
+                    next.procedures = draft.procedures.clone();
+                    next.triggers = draft.triggers.clone();
+                    hub.committed = next;
+                    hub.revision += 1;
+                }
+                s.owner = Rc::new(self.session_id);
+                s.dirty = false;
+            } else {
+                for k in &draft.touched {
+                    hub.locks.insert(k.clone(), owner.clone());
+                }
+            }
+        }
+        draft.touched.clear();
+        *self = draft;
+        Ok(result)
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name="mylite-wire"
+version = "0.1.0-rc.1"
+license = "MIT"
+edition="2021"
+publish=false
+[dependencies]
+mylite={path=".."}
+serde_json="1"
+
+[profile.release]
+opt-level = "s"
+strip = true
