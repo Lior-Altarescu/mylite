@@ -1,6 +1,6 @@
 ![MyLite — a five-pen fixture branches into independent tests with three and five pens](docs/assets/overview.svg)
 
-[![npm](https://img.shields.io/npm/v/%40ilikelegoz%2Fmylite/next?label=npm%20next)](https://www.npmjs.com/package/@ilikelegoz/mylite)
+[![npm](https://img.shields.io/npm/v/mylitedb/next?label=npm%20next)](https://www.npmjs.com/package/mylitedb)
 [![Rust](https://img.shields.io/badge/engine-Rust-b45309)](Cargo.toml)
 [![MySQL comparisons](https://img.shields.io/badge/MySQL-9.7%20%7C%2026.7%20%7C%2026.10-087e77)](COMPATIBILITY.md#phases-4348)
 [![License](https://img.shields.io/badge/license-MIT-854dcb)](LICENSE)
@@ -19,16 +19,16 @@ MyLite is a Rust database for automated tests. The same engine runs inside Node.
 
 ## Quick start
 
-Install [`@ilikelegoz/mylite` from npm](https://www.npmjs.com/package/@ilikelegoz/mylite) in your Node.js project. The package includes TypeScript declarations and WebAssembly builds for Node and browsers. It has no runtime dependencies or install scripts.
+Install [`mylitedb` from npm](https://www.npmjs.com/package/mylitedb) in your Node.js project. The package includes TypeScript declarations and WebAssembly builds for Node and browsers. It has no runtime dependencies or install scripts.
 
 ```sh
-npm install -D @ilikelegoz/mylite@next
+npm install -D mylitedb
 ```
 
-The `next` tag follows prereleases. To use exactly the version tested here, pin rc.5 instead.
+The default install currently gives you rc.5. Use `npm install -D mylitedb@next` to follow prereleases, or pin the version tested here.
 
 ```sh
-npm install --save-dev --save-exact @ilikelegoz/mylite@0.1.0-rc.5
+npm install --save-dev --save-exact mylitedb@0.1.0-rc.5
 ```
 
 If npm cannot find the package, use a local checkout for the file example below. Save the script and SQL file at the repository root and change the import to `import { MyLite } from './index.mjs';`. The checkout includes compiled WebAssembly.
@@ -47,7 +47,7 @@ INSERT INTO stock (sku, qty) VALUES ('pen', 5), ('pad', 8);
 
 ```js
 import { readFile } from 'node:fs/promises';
-import { MyLite } from '@ilikelegoz/mylite';
+import { MyLite } from 'mylitedb';
 
 const file = process.argv[2] ?? new URL('./stock.sql', import.meta.url);
 const sql = await readFile(file, 'utf8');
@@ -81,7 +81,7 @@ To use another fixture with the same table and columns, run `node run-file.mjs .
 Serve `stock.sql` alongside your page. In a browser project that resolves npm imports, fetch the script from the same origin and check the response before executing it.
 
 ```js
-import { initMyLite } from '@ilikelegoz/mylite/browser';
+import { initMyLite } from 'mylitedb/browser';
 
 const MyLite = await initMyLite();
 const response = await fetch('./stock.sql');
@@ -105,7 +105,7 @@ Save the following as `stock.test.mjs` and run `node --test stock.test.mjs`.
 ```js
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { MyLite } from '@ilikelegoz/mylite';
+import { MyLite } from 'mylitedb';
 
 const seed = new MyLite({ version: '26.10' });
 seed.exec(`
@@ -175,8 +175,8 @@ A procedure selected a row into a local variable, then assigned its value to an 
 
 | Environment | How to start |
 | --- | --- |
-| Node.js | Import `MyLite` from `@ilikelegoz/mylite`. The embedded API is synchronous. |
-| Browser | Import `initMyLite` from `@ilikelegoz/mylite/browser`, then call `const MyLite = await initMyLite()`. Serve the WASM file with the application/wasm MIME type. |
+| Node.js | Import `MyLite` from `mylitedb`. The embedded API is synchronous. |
+| Browser | Import `initMyLite` from `mylitedb/browser`, then call `const MyLite = await initMyLite()`. Serve the WASM file with the application/wasm MIME type. |
 | Rust | Use the [source crate](Cargo.toml) as a path dependency. Start with `Database::new()` and `execute(sql, &[])`. |
 | mysql2 or an ORM | Download the complete archive and [start the Unix socket server](GUIDE.md#connect-a-mysql-driver). The included executable targets Linux x86-64. |
 

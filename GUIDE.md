@@ -236,7 +236,7 @@ The Rust API uses `Database::session()`. Open shared sessions outside transactio
 Use parameter and local names that differ from SQL keywords and unqualified column names. Declare integer locals at the start of the procedure. Each invocation starts with fresh local values. The following example reads five units, reserves two and returns the remaining quantity.
 
 ```js
-import { MyLite } from 'mylite';
+import { MyLite } from 'mylitedb';
 const db = new MyLite();
 try {
   db.exec(`
