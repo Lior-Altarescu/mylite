@@ -12,4 +12,4 @@ MyLite implements a subset of MySQL for trusted tests. Use real MySQL to verify 
 - `mylite-0.1.0-rc.2.tar.gz` includes source, tests, both WebAssembly builds and the Linux x86-64 executable. Keep its passwordless Unix socket private.
 - `SHA256SUMS` covers both archives. Run `sha256sum -c SHA256SUMS --ignore-missing` in the download directory.
 
-[Quick start and benchmarks](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.2/README.md) · [Test coverage and gaps](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.2/COMPATIBILITY.md)
+[Quick start and benchmarks](https://github.com/Lior-Altarescu/mylite/blob/main/README.md) · [Test coverage and gaps](https://github.com/Lior-Altarescu/mylite/blob/v0.1.0-rc.2/COMPATIBILITY.md)

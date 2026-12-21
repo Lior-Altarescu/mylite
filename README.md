@@ -10,10 +10,13 @@ MyLite is an in-memory database written in Rust. It runs inside Node.js or a bro
 
 ## Run your first test
 
-Install the JavaScript package directly from GitHub Releases. It includes the compiled engine and has no runtime npm dependencies.
+Download the JavaScript package and SHA256SUMS from the [release page](https://github.com/Lior-Altarescu/mylite/releases/tag/v0.1.0-rc.2), or use the commands below on Linux. Installing the local file works with npm configurations that block remote tarballs. The package includes the compiled engine and has no runtime npm dependencies.
 
 ```sh
-npm install https://github.com/Lior-Altarescu/mylite/releases/download/v0.1.0-rc.2/mylite-0.1.0-rc.2.tgz
+release=https://github.com/Lior-Altarescu/mylite/releases/download/v0.1.0-rc.2
+curl -fsSLO "$release/mylite-0.1.0-rc.2.tgz"
+curl -fsSLO "$release/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing && npm install ./mylite-0.1.0-rc.2.tgz
 ```
 
 Save this as `stock.test.mjs` and run `node --test stock.test.mjs`.
