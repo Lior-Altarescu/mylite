@@ -22,10 +22,10 @@ MyLite is a Rust database for automated tests. The same engine runs inside Node.
 Install [`mylitedb` from npm](https://www.npmjs.com/package/mylitedb) in your Node.js project. The package includes TypeScript declarations and WebAssembly builds for Node and browsers. It has no runtime dependencies or install scripts.
 
 ```sh
-npm install -D mylitedb@next
+npm install -D mylitedb
 ```
 
-The `next` tag follows prereleases. To use exactly the version tested here, pin rc.5 instead.
+The default install currently gives you rc.5. Use `npm install -D mylitedb@next` to follow prereleases, or pin the version tested here.
 
 ```sh
 npm install --save-dev --save-exact mylitedb@0.1.0-rc.5
