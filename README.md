@@ -13,7 +13,9 @@ mylitedb is a Rust database for automated tests. The same engine runs inside Nod
 
 [Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [TCP and replication](#tcp-and-replication) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylitedb/releases)
 
-> **Release candidate 0.1.0-rc.8.** mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
+> **[mylitedb 0.1.0-rc.8](https://github.com/Lior-Altarescu/mylitedb/releases/tag/v0.1.0-rc.8)** · npm `next`
+>
+> mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
 
 **Breaking change in rc.6** · Update Node.js imports and constructor calls to `MyLiteDB`. In browsers, use `initMyLiteDB`. The previous export names have been removed.
 
@@ -25,7 +27,7 @@ Install [`mylitedb` from npm](https://www.npmjs.com/package/mylitedb) in your No
 npm install -D mylitedb
 ```
 
-The default install follows `latest`. Use `mylitedb@next` for the preview channel. To keep test runs on rc.8 as the tags move, pin the exact version.
+The default install follows `latest`. Use `mylitedb@next` for the preview channel. Pin the exact version below to keep test runs reproducible as the tags move.
 
 ```sh
 npm install --save-dev --save-exact mylitedb@0.1.0-rc.8

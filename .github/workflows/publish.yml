@@ -136,7 +136,9 @@ jobs:
           npm test
           npm install --no-save --package-lock=false --ignore-scripts mysql2@3.27.0
           npm run test:server
+          node .github/scripts/release-readme.mjs
           npm pack --ignore-scripts
+          tar -xOf mylitedb-*.tgz package/README.md | cmp - README.md
           npm publish mylitedb-*.tgz --ignore-scripts --dry-run --access public --tag "$CHANNEL"
       - uses: actions/upload-artifact@v4
         with:
@@ -162,3 +164,28 @@ jobs:
         env:
           CHANNEL: ${{ needs.version.outputs.channel }}
         run: npm publish mylitedb-*.tgz --ignore-scripts --access public --tag "$CHANNEL" --registry=https://registry.npmjs.org/
+
+  sync-readme:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Sync GitHub README after successful npm publication
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          node .github/scripts/release-readme.mjs "${TAG#v}"
+          if git diff --quiet -- README.md; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git commit -m "Document npm release $TAG" -- README.md
+          git push origin "HEAD:refs/heads/$BRANCH"

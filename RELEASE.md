@@ -33,3 +33,5 @@ The GitHub Actions workflow in `.github/workflows/publish.yml` publishes the pub
 3. Check the workflow result and run `npm view mylitedb dist-tags --json`. The publish job uses GitHub OIDC to publish the same tarball that passed the dry run.
 
 The workflow builds the Linux and macOS x64 and arm64 servers and Windows x64 server from source, regenerates the Node and browser bindings, and runs the test suites. A failed build or test blocks publishing.
+
+The package job updates the README release link, channel badge and pinned install commands before packing. It checks the README inside the archive. After npm succeeds, the `sync-readme` job updates those same entries on the default branch. Manual dry runs leave GitHub unchanged. Branch rules must allow the workflow to commit README changes. If that step fails, fix the branch permissions and rerun only the failed job to avoid publishing twice.
