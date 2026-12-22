@@ -1,0 +1,164 @@
+name: Publish npm package
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.check.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: check
+        name: Check release tag and select npm channel
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          node <<'JS'
+          const { name, version } = require('./package.json');
+          const { RELEASE_TAG, PRERELEASE, GITHUB_EVENT_NAME } = process.env;
+          const preview = version.includes('-');
+          if (name !== 'mylitedb') throw Error('Unexpected package name');
+          if (GITHUB_EVENT_NAME === 'release') {
+            if (RELEASE_TAG !== 'v' + version) throw Error('Tag must match v' + version);
+            if (PRERELEASE !== String(preview)) throw Error('Release type must match the version');
+          }
+          require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT,
+            'channel=' + (preview ? 'next' : 'latest') + '\n');
+          JS
+
+  native:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15
+            platform: darwin-arm64
+          - os: macos-15-intel
+            platform: darwin-x64
+          - os: windows-latest
+            platform: win32-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build and test native server
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          test "$(node -p 'process.platform + "-" + process.arch')" = "$PLATFORM"
+          cargo build --release --locked --manifest-path wire/Cargo.toml --target-dir target
+          exe=mylite-wire
+          if [[ "$PLATFORM" == win32-* ]]; then exe+=.exe; fi
+          mkdir -p staging
+          cp "target/release/$exe" staging/
+          npm install --no-save --package-lock=false --ignore-scripts mysql2@3.27.0
+          MYLITEDB_TEST_BINARY="staging/$exe" npm run test:server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-${{ matrix.platform }}
+          path: staging/
+          if-no-files-found: error
+
+  wasm:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: cargo test --release --locked
+      - run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-bindgen-cli --version 0.2.100 --locked
+          sh build.sh
+          npm test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bindings
+          path: |
+            pkg/
+            web/
+          if-no-files-found: error
+
+  package:
+    needs: [version, native, wasm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble and dry-run the exact release archive
+        env:
+          CHANNEL: ${{ needs.version.outputs.channel }}
+        run: |
+          cp -R artifacts/bindings/{pkg,web} .
+          install -m 755 artifacts/server-linux-x64/mylite-wire bin/mylite-wire
+          for platform in linux-arm64 darwin-arm64 darwin-x64; do
+            install -m 755 "artifacts/server-$platform/mylite-wire" "bin/$platform/mylite-wire"
+          done
+          install -m 755 artifacts/server-win32-x64/mylite-wire.exe bin/win32-x64/mylite-wire.exe
+          npm test
+          npm install --no-save --package-lock=false --ignore-scripts mysql2@3.27.0
+          npm run test:server
+          npm pack --ignore-scripts
+          npm publish mylitedb-*.tgz --ignore-scripts --dry-run --access public --tag "$CHANNEL"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: mylitedb-*.tgz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+      - name: Publish with npm trusted publishing
+        env:
+          CHANNEL: ${{ needs.version.outputs.channel }}
+        run: npm publish mylitedb-*.tgz --ignore-scripts --access public --tag "$CHANNEL" --registry=https://registry.npmjs.org/
