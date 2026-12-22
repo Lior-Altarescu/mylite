@@ -1,0 +1,116 @@
+[
+  [
+    {
+      "version": "8.4",
+      "tcpReadsPerSecond": 5424,
+      "serverMiB": 9,
+      "poolReadsPerSecond": 13334,
+      "serverMs": 7.6,
+      "pairMs": 7.07,
+      "unixReadsPerSecond": 9415
+    },
+    {
+      "version": "9.7",
+      "tcpReadsPerSecond": 10243,
+      "serverMiB": 8.7,
+      "poolReadsPerSecond": 13340,
+      "serverMs": 7.09,
+      "pairMs": 7.34,
+      "unixReadsPerSecond": 6078
+    },
+    {
+      "version": "26.7",
+      "tcpReadsPerSecond": 9950,
+      "serverMiB": 8.4,
+      "poolReadsPerSecond": 14273,
+      "serverMs": 7.24,
+      "pairMs": 7.5,
+      "unixReadsPerSecond": 7562
+    },
+    {
+      "version": "26.10",
+      "tcpReadsPerSecond": 7077,
+      "serverMiB": 8.8,
+      "poolReadsPerSecond": 16509,
+      "serverMs": 5.73,
+      "pairMs": 6.87,
+      "unixReadsPerSecond": 6206
+    }
+  ],
+  [
+    {
+      "version": "8.4",
+      "tcpReadsPerSecond": 9908,
+      "serverMiB": 8.8,
+      "poolReadsPerSecond": 6636,
+      "serverMs": 6.82,
+      "pairMs": 9.19,
+      "unixReadsPerSecond": 7595
+    },
+    {
+      "version": "9.7",
+      "tcpReadsPerSecond": 7566,
+      "serverMiB": 9,
+      "poolReadsPerSecond": 12299,
+      "serverMs": 5.65,
+      "pairMs": 5.67,
+      "unixReadsPerSecond": 6739
+    },
+    {
+      "version": "26.7",
+      "tcpReadsPerSecond": 10786,
+      "serverMiB": 8.9,
+      "poolReadsPerSecond": 15111,
+      "serverMs": 5.49,
+      "pairMs": 6.67,
+      "unixReadsPerSecond": 6297
+    },
+    {
+      "version": "26.10",
+      "tcpReadsPerSecond": 7196,
+      "serverMiB": 8.8,
+      "poolReadsPerSecond": 17551,
+      "serverMs": 6.84,
+      "pairMs": 6.45,
+      "unixReadsPerSecond": 5806
+    }
+  ],
+  [
+    {
+      "version": "8.4",
+      "tcpReadsPerSecond": 6924,
+      "serverMiB": 8.8,
+      "poolReadsPerSecond": 13507,
+      "serverMs": 7.12,
+      "pairMs": 8.6,
+      "unixReadsPerSecond": 7644
+    },
+    {
+      "version": "9.7",
+      "tcpReadsPerSecond": 11190,
+      "serverMiB": 9,
+      "poolReadsPerSecond": 15005,
+      "serverMs": 7.48,
+      "pairMs": 6.56,
+      "unixReadsPerSecond": 7548
+    },
+    {
+      "version": "26.7",
+      "tcpReadsPerSecond": 5547,
+      "serverMiB": 8.9,
+      "poolReadsPerSecond": 18836,
+      "serverMs": 6.16,
+      "pairMs": 6.87,
+      "unixReadsPerSecond": 12707
+    },
+    {
+      "version": "26.10",
+      "tcpReadsPerSecond": 6226,
+      "serverMiB": 9,
+      "poolReadsPerSecond": 15877,
+      "serverMs": 7.3,
+      "pairMs": 6.28,
+      "unixReadsPerSecond": 7889
+    }
+  ]
+]

@@ -23,6 +23,26 @@ function executable(path) {
     "Build wire/Cargo.toml for your platform and pass executable",
   );
 }
+// Only the parent launching these processes can introduce a peer. Secrets
+// stay outside the public connection options and the SQL protocol.
+const standalone = new Map();
+async function syncPeers() {
+  await Promise.all(
+    [...standalone.keys()].map((owner) =>
+      owner
+        .control(
+          0,
+          "peers",
+          [...standalone]
+            .filter(([other]) => owner !== other)
+            .map(([, p]) => p),
+        )
+        .catch((e) => {
+          if (!owner.closed) throw e;
+        }),
+    ),
+  );
+}
 export class MyLiteDBServer {
   #conn;
   #online = true;
@@ -36,6 +56,15 @@ export class MyLiteDBServer {
     this.owner = owner;
     this.index = index;
     this.connectionOptions = Object.freeze(connectionOptions);
+  }
+  getContainerName() {
+    return this.owner.aliases?.[this.index] ?? "mysql-" + this.port;
+  }
+  pause() {
+    return this.partition();
+  }
+  resume() {
+    return this.heal();
   }
   getHost() {
     return this.connectionOptions.host;
@@ -109,10 +138,14 @@ export class MyLiteDBServer {
     await this.owner.closePools(this.index);
     this.#conn = undefined;
   }
+  async clearConnections() {
+    this.#conn = undefined;
+    this.#online = true;
+    await this.owner.closePools(this.index);
+  }
   async restart() {
     await this.owner.control(this.index, "restart");
-    this.#online = true;
-    this.#conn = undefined;
+    await this.clearConnections();
   }
   async partition() {
     await this.owner.control(this.index, "isolate");
@@ -170,6 +203,31 @@ export async function launch(options, replicas) {
       : await readFile(options.initFile, "utf8");
   if (initSql !== undefined && typeof initSql !== "string")
     throw TypeError("Expected SQL text");
+  const {
+    aliases = !replicas && options.name !== undefined
+      ? [options.name]
+      : undefined,
+    autoConfigure = true,
+  } = options;
+  if (
+    aliases !== undefined &&
+    (!Array.isArray(aliases) ||
+      aliases.length !== replicas + 1 ||
+      aliases.some(
+        (a) =>
+          typeof a !== "string" ||
+          !/^[a-z][a-z0-9_.-]{0,62}$/i.test(a) ||
+          a.toLowerCase() === "localhost",
+      ) ||
+      new Set(aliases.map((a) => a.toLowerCase())).size !== aliases.length)
+  )
+    throw TypeError("Provide a unique hostname for every node");
+  const settingsFile =
+    options.settingsFile === undefined
+      ? undefined
+      : resolve(options.settingsFile);
+  if (settingsFile && replicas)
+    throw Error("settingsFile requires a standalone server");
   const child = spawn(executable(options.executable), ["--tcp"], {
     stdio: ["pipe", "pipe", "inherit"],
   });
@@ -181,6 +239,7 @@ export async function launch(options, replicas) {
   });
   const owner = {
     closed: false,
+    aliases: aliases ? Object.freeze([...aliases]) : undefined,
     pools: new Map(),
     async closePools(index) {
       const pending = [];
@@ -204,6 +263,7 @@ export async function launch(options, replicas) {
   child.stdin.on("error", () => child.kill());
   child.on("close", () => {
     owner.closed = true;
+    if (standalone.delete(owner)) void syncPeers().catch(() => {});
     void owner.closePools();
   });
   const next = async () => {
@@ -226,8 +286,12 @@ export async function launch(options, replicas) {
     return task;
   };
   try {
+    const peerKey =
+      replicas === 0 ? randomBytes(32).toString("hex") : undefined;
     child.stdin.write(
       JSON.stringify({
+        settingsFile,
+        peerKey,
         version,
         port,
         database,
@@ -235,11 +299,24 @@ export async function launch(options, replicas) {
         password,
         replicas,
         coPrimary,
+        aliases,
+        autoConfigure,
         initSql,
       }) + "\n",
     );
-    const { ports, error } = await next();
+    const { ports, error, link } = await next();
     if (error) throw Error(error);
+    if (link) {
+      const name = aliases?.[0] ?? "mysql-" + ports[0];
+      if (
+        [...standalone.values()].some(
+          (p) => p.name.toLowerCase() === name.toLowerCase(),
+        )
+      )
+        throw Error("Duplicate standalone hostname");
+      standalone.set(owner, { port: ports[0], name, key: peerKey, link });
+      await syncPeers();
+    }
     return ports.map(
       (port, index) =>
         new MyLiteDBServer(owner, index, {

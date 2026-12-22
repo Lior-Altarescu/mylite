@@ -9,7 +9,7 @@ import { resolve, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import assert from "node:assert/strict";
 import mysql from "mysql2/promise";
-import { withCluster } from "mylitedb/testing";
+import { withCluster, withServer } from "mylitedb/testing";
 
 async function freePort() {
   const s = createServer().listen(0, "127.0.0.1");
@@ -74,8 +74,46 @@ async function run(primary, replica) {
   result.push((await status()).Replica_SQL_Running, await data());
   return result;
 }
+async function verifyLocal(version, expected) {
+  const actual = await withCluster(
+    ({ primary, replicas: [r] }) =>
+      run(
+        (sql) => primary.query(sql),
+        (sql) => r.query(sql),
+      ),
+    { version },
+  );
+  assert.deepEqual(actual, expected);
+  const separate = await withServer(
+    (p) =>
+      withServer(
+        async (r) => {
+          await r.query(
+            "CHANGE REPLICATION SOURCE TO SOURCE_HOST='127.0.0.1',SOURCE_PORT=?,SOURCE_AUTO_POSITION=1",
+            [p.port],
+          );
+          await r.startReplication();
+          return run(
+            (sql) => p.query(sql),
+            (sql) => r.query(sql),
+          );
+        },
+        { version },
+      ),
+    { version },
+  );
+  assert.deepEqual(separate, expected);
+  return actual;
+}
 for (const release of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
   const version = release.slice(0, release.lastIndexOf("."));
+  if (process.argv[2] === "--local") {
+    await verifyLocal(version, [
+      [{ id: 2 }], 1, "No", [{ id: 2 }], 1, 0, "Yes", [{ id: 2 }, { id: 3 }],
+    ]);
+    console.log(version, "local cluster and independent replication fixtures passed");
+    continue;
+  }
   const root = resolve(process.argv[2], release);
   const temp = await mkdtemp(join(tmpdir(), "cluster-"));
   const processes = [];
@@ -144,17 +182,13 @@ for (const release of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
     );
     await replica.query("START REPLICA");
     const expected = await run(primary.query, replica.query);
-    const actual = await withCluster(
-      ({ primary, replicas: [r] }) =>
-        run(
-          (sql) => primary.query(sql),
-          (sql) => r.query(sql),
-        ),
-      { version },
-    );
-    assert.deepEqual(actual, expected);
+    const actual = await verifyLocal(version, expected);
     await replica.query("STOP REPLICA");
-    console.log(release, "replica state, topology and rows matched", actual);
+    console.log(
+      release,
+      "cluster and independent replica state, topology and rows matched",
+      actual,
+    );
   } catch (e) {
     throw Error(release + " " + (e.sqlState ? e.code : e.message));
   } finally {

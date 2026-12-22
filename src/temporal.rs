@@ -1,4 +1,6 @@
 use super::*;
+mod quantity;
+pub(crate) use quantity::{compound, quantity};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
 use Cell::*;
 const BAD: &str = "1292 22007 Incorrect datetime value";
@@ -65,7 +67,7 @@ pub(super) fn normalize(kind: &DataType, t: &str) -> Result<String> {
         require(seconds <= 3020399, BAD)?;
         return Ok(format!(
             "{}{:02}:{:02}:{:02}{}",
-            if t.starts_with('-') { "-" } else { "" },
+            if t.starts_with('-') && (seconds != 0 || n != 0) { "-" } else { "" },
             seconds / 3600,
             seconds / 60 % 60,
             seconds % 60,
@@ -101,15 +103,31 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
         return Ok(Null);
     }
     if name == "SEC_TO_TIME" {
-        let Num(n) = a[0] else { return Err(BAD.into()) };
-        let s = n.unsigned_abs().min(3020399);
-        return Ok(Text(format!(
-            "{}{:02}:{:02}:{:02}",
-            if n < 0 { "-" } else { "" },
-            s / 3600,
-            s / 60 % 60,
-            s % 60
-        )));
+        use rust_decimal::Decimal;
+        let (mut value, scale) = match a[0] {
+            Num(n) => (Decimal::from(n), 0),
+            Fixed(n) => (n, n.scale().min(6)),
+            _ => return Err(BAD.into()),
+        };
+        let max = Decimal::from(3020399);
+        value = value.clamp(-max, max);
+        let strategy = if TRUNCATE.get() {
+            rust_decimal::RoundingStrategy::ToZero
+        } else {
+            rust_decimal::RoundingStrategy::MidpointAwayFromZero
+        };
+        value = value.round_dp_with_strategy(scale, strategy);
+        value.rescale(scale);
+        let digits = value.mantissa().unsigned_abs();
+        let base = 10u128.pow(scale);
+        let s = digits / base;
+        let mut out = format!("{}{:02}:{:02}:{:02}",
+            if value < Decimal::ZERO { "-" } else { "" },
+            s / 3600, s / 60 % 60, s % 60);
+        if scale > 0 {
+            out += &format!(".{:0width$}", digits % base, width = scale as usize);
+        }
+        return Ok(Text(out));
     }
     if name == "TIMESTAMPDIFF" || name == "TIMESTAMPADD" {
         let Text(unit) = &a[0] else {
@@ -136,12 +154,19 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
         _ => return Err(BAD.into()),
     };
     if name == "TIME_TO_SEC" {
-        let Ok((h, m, s, _)) = parts(t.trim_start_matches('-')) else {
+        let Ok((h, m, s, ns)) = parts(t.strip_prefix('-').unwrap_or(t)) else {
             return Ok(Null);
         };
-        return Ok(Num(
-            (h * 3600 + m * 60 + s) * if t.starts_with('-') { -1 } else { 1 }
-        ));
+        let sign = if t.starts_with('-') { -1 } else { 1 };
+        let seconds = h * 3600 + m * 60 + s;
+        let scale = t.split_once('.').map_or(0, |(_, f)| f.len().min(6) as u32);
+        if scale == 0 {
+            return Ok(Num(seconds * sign));
+        }
+        let micros = (ns as i64 + if TRUNCATE.get() { 0 } else { 500 }) / 1000;
+        let mut value = rust_decimal::Decimal::new(sign * (seconds * 1_000_000 + micros), 6);
+        value.rescale(scale);
+        return Ok(Fixed(value));
     }
     if matches!(name, "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND") {
         let (h, m, s, n) = parts(
@@ -265,17 +290,19 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
     })
 }
 
-pub(super) fn interval(value: Cell, amount: Cell, unit: &str, subtract: bool) -> Result<Cell> {
-    if value == Null || amount == Null {
-        return Ok(Null);
+pub(super) fn range_key(value: &Cell) -> Result<NaiveDateTime> {
+    let Text(t) = value.raw() else { return Err(BAD.into()) };
+    if t.contains(':') && !t.contains([' ', 'T']) {
+        // TIME is a signed duration and may exceed 24 hours.
+        let (h, m, s, ns) = parts(t.strip_prefix('-').unwrap_or(&t))?;
+        let delta = TimeDelta::seconds(h * 3600 + m * 60 + s) + TimeDelta::nanoseconds(ns as i64);
+        let origin = chrono::DateTime::UNIX_EPOCH.naive_utc();
+        return Ok(if t.starts_with('-') { origin - delta } else { origin + delta });
     }
-    let (Text(t), Num(mut n)) = (value.raw(), amount) else {
-        return Err(BAD.into());
-    };
-    if subtract {
-        n = n.checked_neg().ok_or(BAD)?;
-    }
-    let dt = datetime(&t)?;
+    datetime(&t)
+}
+
+pub(super) fn shift_datetime(dt: NaiveDateTime, n: i64, unit: &str) -> Result<Option<NaiveDateTime>> {
     let new = match unit {
         "MICROSECOND" => dt.checked_add_signed(TimeDelta::microseconds(n)),
         "YEAR" | "QUARTER" | "MONTH" => {
@@ -308,6 +335,20 @@ pub(super) fn interval(value: Cell, amount: Cell, unit: &str, subtract: bool) ->
             )
         }
     };
+    Ok(new)
+}
+
+pub(super) fn interval(value: Cell, amount: Cell, unit: &str, subtract: bool) -> Result<Cell> {
+    if value == Null || amount == Null {
+        return Ok(Null);
+    }
+    let Text(t) = value.raw() else { return Err(BAD.into()) };
+    let (mut n, unit) = quantity(&functions::string(&amount), unit)?;
+    if subtract {
+        n = n.checked_neg().ok_or(BAD)?;
+    }
+    let dt = datetime(&t)?;
+    let new = shift_datetime(dt, n, unit)?;
     Ok(match new {
         Some(d) if (1000..=9999).contains(&d.year()) => Text(if unit == "MICROSECOND" {
             d.format("%Y-%m-%d %H:%M:%S%.6f").to_string()

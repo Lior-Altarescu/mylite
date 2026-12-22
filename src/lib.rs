@@ -1,14 +1,20 @@
 mod admin;
+pub use admin::separate_host;
 mod collation;
+mod coercion;
 mod diagnostics;
 mod document;
 mod expr;
 mod functions;
 mod gtid;
+pub mod interrupt;
 pub use gtid::PENDING as GTID_WAIT_PENDING;
+pub const LOCK_WAIT_PENDING: &str = "Internal advisory lock wait pending";
 mod numbers;
+mod multi;
 mod online;
 mod prepared;
+pub use prepared::WireType;
 mod program;
 mod query;
 mod schema;
@@ -54,8 +60,9 @@ type Result<T> = std::result::Result<T, String>;
 pub struct Database {
     server: admin::Server,
     blocker: Option<u32>,
+    sleep_interrupted: bool,
     wait_elapsed: Option<std::time::Duration>,
-    lock_timeout: Option<u32>,
+    session_settings: std::collections::BTreeMap<String, Cell>,
     advisory: std::cell::OnceCell<session::Advisory>,
     wire_columns: bool,
     manual_commit: bool,
@@ -75,11 +82,18 @@ pub struct Database {
     schemas: rpds::RedBlackTreeSet<String>,
     catalog: Option<String>,
     session_id: u32,
+    outer_rows: Vec<(std::rc::Rc<Scope>, std::rc::Rc<Row>)>,
+    last_insert_id: u64,
+    assigned_id: std::rc::Rc<std::cell::Cell<Option<u64>>>,
+    row_count: i64,
     connection_collation: Option<&'static str>,
     zone: Option<String>,
     read_committed: bool,
+    next_read_committed: Option<bool>,
     mode: Option<String>,
     warnings: Vec<(u16, String)>,
+    // Query clones share this statement's first GROUP_CONCAT truncation.
+    concat_cut: Option<std::rc::Rc<std::cell::Cell<Option<usize>>>>,
     has_error: bool,
     socket: Option<String>,
     relaxed: bool,
@@ -218,7 +232,17 @@ impl Database {
             Statement::Query(_) | Statement::Use(_) | Statement::ShowCreate { .. }
         );
         options.relaxed = self.relaxed;
-        let result = draft.apply(stmt, &mut params, arrays, options)?;
+        // Subquery clones share this statement's setter. Nested trigger
+        // statements get an independent slot and restore the caller's slot.
+        draft.assigned_id = Default::default();
+        let mut result = draft.apply(stmt, &mut params, arrays, options)?;
+        if let Some(id) = draft.assigned_id.get() {
+            draft.last_insert_id = id;
+            if result.get("affectedRows").is_some() {
+                result["insertId"] = json!(id);
+            }
+        }
+        draft.assigned_id = self.assigned_id.clone();
         require(params.next().is_none(), "unused parameters")?;
         if validate {
             draft.references(self, mutations)?;
@@ -246,10 +270,18 @@ impl Database {
         t: TableWithJoins,
         set: Option<Vec<Assignment>>,
         filter: Option<Expr>,
+        bounds: syntax::WriteBounds,
         args: &mut Args,
     ) -> Result<Value> {
-        require(t.joins.is_empty(), "multi-table write unsupported")?;
-        let (mut n, alias) = self.resolve_table(&t.relation)?;
+        require(
+            t.joins.is_empty() || (bounds.limit.is_none() && bounds.order.is_empty()),
+            "1221 HY000 Incorrect usage of UPDATE or DELETE with ORDER BY or LIMIT",
+        )?;
+        if !t.joins.is_empty() {
+            return self.joined_write(t, set, &[], filter, args);
+        }
+        let (target, alias) = self.resolve_table(&t.relation)?;
+        let mut n = target.clone();
         let mut filter = filter;
         if let Some(view) = self.views.get(&n) {
             let (base, condition) = writable_view(view, schema::parts(&n).0)?;
@@ -266,10 +298,32 @@ impl Database {
                 });
             }
         }
+        // Keep the statement's original persistent roots for correlated reads.
+        // A direct read of the write target is not permitted by MySQL.
+        let check_source = |name: &ObjectName| {
+            if self.table_key(name).is_ok_and(|key| key == n || key == target) {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        };
+        require(
+            visit_relations(&set, check_source).is_continue()
+                && visit_relations(&filter, check_source).is_continue(),
+            "1093 HY000 Cannot specify target table for update in FROM clause",
+        )?;
+        let owner = if matches!(t.relation, TableFactor::Table { alias: Some(_), .. }) {
+            alias
+        } else {
+            target
+        };
+        let read = self.clone();
         self.write_rows(
             n,
             if set.is_some() { "UPDATE" } else { "DELETE" },
-            |t, ids, before, d| t.modify(&t.scope(&alias), set, filter, args, ids, before, d),
+            |table, ids, before, d| table.modify(
+                &read, &table.scope(&owner), set, filter, bounds, args, ids, before, d,
+            ),
         )
     }
     fn apply(
@@ -561,6 +615,9 @@ impl Database {
                     let t = self.table(&n)?.renamed(table_name.clone())?;
                     self.tables.remove_mut(&n);
                     self.tables.insert_mut(target.clone(), t);
+                    if schema::parts(&n).0 == schema::parts(&target).0 {
+                        self.rename_references(&n, Some(crate::table_name(table_name)?), None)?;
+                    }
                     if self.temporary.contains(&n) {
                         self.temporary.remove_mut(&n);
                         self.temporary.insert_mut(target.clone());
@@ -574,8 +631,17 @@ impl Database {
                     }
                     return Ok(json!({"affectedRows":0}));
                 }
+                let renames: Vec<_> = operations.iter().filter_map(|op| match op {
+                    AlterTableOperation::RenameColumn { old_column_name, new_column_name } => {
+                        Some((old_column_name.clone(), new_column_name.clone()))
+                    }
+                    _ => None,
+                }).collect();
                 let table = self.table(&n)?.alter(operations, options)?;
-                self.tables.insert_mut(n, table);
+                self.tables.insert_mut(n.clone(), table);
+                for (old, new) in &renames {
+                    self.rename_references(&n, None, Some((old, new)))?;
+                }
                 Ok(json!({"affectedRows":0}))
             }
             Statement::Drop {
@@ -651,10 +717,11 @@ impl Database {
                     }
                     _ => None,
                 };
+                let read = self.clone();
                 self.write_rows(
                     self.table_key(&i.table_name)?,
                     "INSERT",
-                    |t, ids, before, d| t.insert(i, source, args, ids, before, d),
+                    |t, ids, before, d| t.insert(&read, i, source, args, ids, before, d),
                 )
             }
             Statement::Update {
@@ -664,21 +731,27 @@ impl Database {
                 from: None,
                 returning: None,
                 or: None,
-            } => self.modify(table, Some(assignments), selection, args),
+            } => self.modify(table, Some(assignments), selection, options.bounds, args),
             Statement::Delete(d) => {
                 let FromTable::WithFromKeyword(mut tables) = d.from else {
                     return Err("expected DELETE FROM".into());
                 };
                 require(
                     tables.len() == 1
-                        && d.tables.is_empty()
                         && d.using.is_none()
                         && d.order_by.is_empty()
                         && d.limit.is_none()
                         && d.returning.is_none(),
                     "unsupported DELETE clause",
                 )?;
-                self.modify(tables.pop().unwrap(), None, d.selection, args)
+                let from = tables.pop().unwrap();
+                if !d.tables.is_empty() {
+                    require(options.bounds.order.is_empty() && options.bounds.limit.is_none(),
+                        "1221 HY000 Incorrect usage of DELETE with ORDER BY or LIMIT")?;
+                    return self.joined_write(from, None, &d.tables, d.selection, args);
+                }
+                require(from.joins.is_empty(), "1064 42000 Expected DELETE target")?;
+                self.modify(from, None, d.selection, options.bounds, args)
             }
             Statement::Call(f) => self.call_procedure(f, args, arrays),
             Statement::Query(q) => {
@@ -750,18 +823,22 @@ impl Database {
         self.connect()
     }
     pub fn reset(&mut self) {
+        self.last_insert_id = 0;
+        self.row_count = 0;
         self.server.reset_roles();
+        self.server.unlock_tables();
         if let Some(locks) = self.advisory.get_mut() {
             locks.reset()
         }
         self.manual_commit = false;
-        self.lock_timeout = None;
+        self.inherit_variables();
         self.cache.reset();
         self.abort();
         self.refresh();
         self.connection_collation = None;
         self.zone = None;
         self.read_committed = false;
+        self.next_read_committed = None;
         self.relaxed = false;
         self.mode = None;
         self.warnings.clear();
@@ -772,6 +849,8 @@ impl Database {
         self.temporary = Default::default();
         self.selected = None;
         self.catalog = None;
+        self.blocker = None;
+        self.server.observe(self);
     }
     #[cfg(target_arch = "wasm32")]
     pub fn batch(&mut self, sql: &str, arrays: bool) -> std::result::Result<String, String> {
@@ -823,6 +902,15 @@ impl Database {
     }
     pub fn blocking_session(&self) -> Option<u32> {
         self.blocker
+    }
+    pub fn reset_connection(&mut self) {
+        // COM_RESET_CONNECTION retains the current database and login.
+        let selected = self.selected.take();
+        let catalog = self.catalog.take();
+        self.reset();
+        self.selected = selected;
+        self.catalog = catalog;
+        self.server.observe(self);
     }
     pub fn enable_wire_columns(&mut self) {
         self.wire_columns = true;

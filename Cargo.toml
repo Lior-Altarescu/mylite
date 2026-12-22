@@ -1,6 +1,6 @@
 [package]
 name = "mylite"
-version = "0.1.0-rc.8"
+version = "0.1.0-rc.9"
 license = "MIT"
 edition = "2021"
 publish = false
@@ -27,3 +27,15 @@ wasm-bindgen = "=0.2.100"
 [profile.release]
 opt-level = "s"
 strip = true
+
+[features]
+replication = ["dep:serde", "dep:rmp-serde", "rpds/serde", "sqlparser/serde", "bigdecimal/serde", "rust_decimal/serde"]
+
+[dependencies.serde]
+version = "1"
+features = ["derive", "rc"]
+optional = true
+
+[dependencies.rmp-serde]
+version = "1.3"
+optional = true

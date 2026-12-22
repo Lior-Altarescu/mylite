@@ -6,6 +6,7 @@ type Snapshot = Tree<String, Table>;
 #[derive(Clone)]
 pub(super) struct Transaction {
     start: Snapshot,
+    pub(super) read_committed: bool,
     pub(super) view: Option<Snapshot>,
     points: Rc<Vec<(String, Snapshot)>>,
 }
@@ -24,10 +25,19 @@ impl Database {
         )?;
         Ok(())
     }
+    pub(super) fn current_read_committed(&self) -> bool {
+        self.transaction
+            .as_ref()
+            .map_or(self.read_committed, |tx| tx.read_committed)
+    }
     pub(super) fn begin(&mut self) {
         // A second BEGIN commits the previous transaction.
         self.transaction = Some(Transaction {
             start: self.tables.clone(),
+            read_committed: self
+                .next_read_committed
+                .take()
+                .unwrap_or(self.read_committed),
             view: None,
             points: Default::default(),
         });
@@ -75,6 +85,9 @@ impl Database {
                     savepoint: None,
                 } => {
                     if let Some(tx) = self.transaction.take() {
+                        if *chain {
+                            self.next_read_committed = Some(tx.read_committed);
+                        }
                         if matches!(stmt, Rollback { .. }) {
                             self.restore(tx.start);
                         }

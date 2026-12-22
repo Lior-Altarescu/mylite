@@ -8,6 +8,7 @@ pub(crate) struct Diagnostics {
     pub found_rows: bool,
     pub preserve_zero: bool,
     pub row: usize,
+    pub generated_id: Option<i64>,
     pub messages: Vec<(u16, String)>,
 }
 impl Database {

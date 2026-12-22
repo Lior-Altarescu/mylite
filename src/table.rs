@@ -1,4 +1,6 @@
 mod catalog;
+mod dependencies;
+pub(crate) use dependencies::JoinFacts;
 mod partition;
 use super::*;
 use Cell::*;
@@ -7,6 +9,7 @@ mod storage;
 use ddl::*;
 
 #[derive(Clone)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 struct Column {
     collation: String,
     name: String,
@@ -81,12 +84,14 @@ impl Column {
             self.kind,
             DataType::Float(_) | DataType::Double | DataType::DoublePrecision
         ) {
-            *v = Real(
-                v.big()?
-                    .to_string()
-                    .parse()
-                    .map_err(|_| "1264 22003 float overflow")?,
-            );
+            let mut number = v.big()?.to_string();
+            if matches!(self.kind, DataType::Float(None | Some(0..=24))) {
+                // Round at assignment, before indexing, filtering or aggregation.
+                let rounded = number.parse::<f32>().map_err(|_| "1264 22003 float overflow")?;
+                require(rounded.is_finite(), "1264 22003 float overflow")?;
+                number = rounded.to_string();
+            }
+            *v = Real(number.parse().map_err(|_| "1264 22003 float overflow")?);
             return Ok(());
         }
         if let DataType::Decimal(spec) = self.kind {
@@ -182,6 +187,7 @@ impl Column {
 }
 
 #[derive(Clone)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 struct Index {
     fields: Vec<usize>,
     unique: bool,
@@ -230,7 +236,12 @@ impl Index {
 }
 
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Table {
+    // Transient descriptors for materialized CTEs, whose virtual columns
+    // would otherwise lose the types of an empty source.
+    #[cfg_attr(feature = "replication", serde(skip))]
+    pub(crate) projected_types: Option<std::rc::Rc<Vec<WireType>>>,
     spatial_keys: std::collections::BTreeSet<String>,
     scheme: Option<std::rc::Rc<partition::Scheme>>,
     options: std::rc::Rc<syntax::Options>,
@@ -274,6 +285,8 @@ impl Table {
         let mut keys = vec![];
         for d in c.columns {
             let i = t.columns.len();
+            require(!matches!(d.data_type, DataType::Float(Some(54..))),
+                "1063 42000 Incorrect column specifier for FLOAT")?;
             require(
                 !t.columns
                     .iter()
@@ -777,8 +790,25 @@ impl Table {
         }
         Ok(hits)
     }
+    pub(super) fn assignment_default(&self, field: usize, expr: &Expr) -> Result<Option<Term>> {
+        if matches!(expr, Expr::Identifier(n) if n.quote_style.is_none() && n.value.eq_ignore_ascii_case("DEFAULT")) {
+            let column = &self.columns[field];
+            require(
+                !self.options.no_default.contains(&column.name),
+                "1364 HY000 Field does not have a default value",
+            )?;
+            return Ok(Some(self.rules.defaults.get(&field)
+                .or_else(|| self.rules.generated.get(&field))
+                .cloned()
+                .unwrap_or_else(|| Term::Const(column.default.clone()))));
+        }
+        require(!self.rules.generated.contains_key(&field), "generated column is read-only")?;
+        Ok(None)
+    }
+
     pub fn insert(
         &mut self,
+        db: &Database,
         i: Insert,
         source: Option<(Vec<String>, Vec<Row>)>,
         args: &mut Args,
@@ -806,7 +836,7 @@ impl Table {
                 .collect::<std::collections::HashSet<_>>()
                 .len()
                 == fields.len(),
-            "duplicate column",
+            "1110 42000 Column specified twice",
         )?;
         let mismatch = "1136 21S01 Column count doesn't match value count at row 1";
         let inputs: Vec<Vec<Option<Cell>>> = if let Some((names, rows)) = source {
@@ -830,10 +860,33 @@ impl Table {
                         position + 1
                     ));
                 }
-                batch.push(exprs.iter().map(|e| {
-                    if matches!(e,Expr::Identifier(n) if n.quote_style.is_none()&&n.value.eq_ignore_ascii_case("DEFAULT")){Ok(None)}
-                    else {Term::bind(e,&vec![],args)?.eval(&[]).map(Some)}
-                }).collect::<Result<_>>()?);
+                // Build a scope only for expressions that read earlier fields.
+                // Literal and parameter batches can avoid cloning every value.
+                let mut input: Vec<Option<Cell>> = Vec::with_capacity(fields.len());
+                for expr in exprs {
+                    if matches!(expr, Expr::Identifier(n) if n.quote_style.is_none() && n.value.eq_ignore_ascii_case("DEFAULT")) {
+                        input.push(None);
+                        continue;
+                    }
+                    let mut scope = Scope::new();
+                    let mut prior = vec![];
+                    if visit_expressions(expr, |e| {
+                        if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                            std::ops::ControlFlow::Break(())
+                        } else {
+                            std::ops::ControlFlow::Continue(())
+                        }
+                    }).is_break() {
+                        let table = &table_name(&i.table_name)?.value;
+                        for (&field, value) in fields.iter().zip(&input) {
+                            let column = &self.columns[field];
+                            scope.push((table.clone(), column.name.clone()));
+                            prior.push(value.clone().unwrap_or_else(|| column.default.clone()));
+                        }
+                    }
+                    input.push(Some(Term::bind_query(Some(db), expr, &scope, args)?.eval(&prior)?));
+                }
+                batch.push(input);
             }
             batch
         };
@@ -874,11 +927,10 @@ impl Table {
                     return Err("expected column".into());
                 };
                 let j = col(&scope, &Expr::Identifier(single(&target)?.clone()))?;
-                require(
-                    !self.rules.generated.contains_key(&j),
-                    "generated column is read-only",
-                )?;
-                let term = Term::bind(&a.value, &scope, args)?;
+                let term = match self.assignment_default(j, &a.value)? {
+                    Some(default) => default,
+                    None => Term::bind_query(Some(db), &a.value, &scope, args)?,
+                };
                 if alias.is_empty() && (self.columns.len()..scope.len()).any(|k| term.references(k))
                 {
                     d.messages.push((1287,"'VALUES function' is deprecated and will be removed in a future release. Please use an alias (INSERT INTO ... VALUES (...) AS alias) and replace VALUES(col) in the ON DUPLICATE KEY UPDATE clause with alias.col instead".into()));
@@ -992,14 +1044,17 @@ impl Table {
             touched.push(self.serial);
             count += 1;
         }
+        d.generated_id = first;
         let id = first.unwrap_or(last);
         Ok(json!({"affectedRows":count,"insertId":id}))
     }
     pub fn modify(
         &mut self,
+        db: &Database,
         scope: &Scope,
         set: Option<Vec<Assignment>>,
         filter: Option<Expr>,
+        bounds: syntax::WriteBounds,
         args: &mut Args,
         touched: &mut Vec<u64>,
         before: &[(usize, Term)],
@@ -1011,23 +1066,80 @@ impl Table {
             let AssignmentTarget::ColumnName(n) = a.target else {
                 return Err("expected column".into());
             };
-            let field = col(scope, &Expr::Identifier(single(&n)?.clone()))?;
-            require(
-                !self.rules.generated.contains_key(&field),
-                "generated column is read-only",
-            )?;
-            edits.push((field, Term::bind(&a.value, scope, args)?));
+            let field = match n.0.as_slice() {
+                [id] => col(scope, &Expr::Identifier(id.clone()))?,
+                _ => col(scope, &Expr::CompoundIdentifier(n.0))?,
+            };
+            let term = match self.assignment_default(field, &a.value)? {
+                Some(default) => default,
+                None => db.subterm(&a.value, scope, args)?,
+            };
+            edits.push((field, term));
         }
-        let p = predicate(filter.as_ref(), scope, args)?;
-        let ids = self.matching(&p)?;
-        touched.extend_from_slice(&ids);
-        let mut changed = 0;
-        for &id in &ids {
-            let old = self.rows.get(&id).unwrap();
+        let p = match filter {
+            Some(e) => db.subterm(&e, scope, args)?,
+            None => Term::Const(Num(1)),
+        };
+        let mut order = vec![];
+        for key in bounds.order {
+            order.push((Term::bind(&key.expr, scope, args)?, key.asc.unwrap_or(true)));
+        }
+        let limit = match bounds.limit {
+            None => usize::MAX,
+            Some(sqlparser::tokenizer::Token::Number(n, _)) => {
+                usize::try_from(n.parse::<u64>().map_err(|_| "1064 42000 Invalid LIMIT")?).unwrap_or(usize::MAX)
+            }
+            Some(_) => {
+                let n = args.next().and_then(Value::as_u64).ok_or("1210 HY000 Incorrect LIMIT argument")?;
+                usize::try_from(n).unwrap_or(usize::MAX)
+            }
+        };
+        let mut ids = if limit == 0 { vec![] } else { self.matching(&p)? };
+        // Freeze order before changing any indexed values. LIMIT counts matches,
+        // including rows whose assignments leave their values unchanged.
+        if !order.is_empty() {
+            let mut keyed = Vec::with_capacity(ids.len());
+            for id in ids {
+                let row = self.rows.get(&id).unwrap();
+                let keys = order.iter().map(|(term, _)| term.eval(row)).collect::<Result<Vec<_>>>()?;
+                keyed.push((id, keys));
+            }
+            keyed.sort_by(|(_, a), (_, b)| {
+                for (i, (_, asc)) in order.iter().enumerate() {
+                    let cmp = a[i].cmp(&b[i]);
+                    if !cmp.is_eq() {
+                        return if *asc { cmp } else { cmp.reverse() };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            ids = keyed.into_iter().map(|(id, _)| id).collect();
+        }
+        ids.truncate(limit);
+        self.apply_batch(&ids, delete, touched, before, d, |_, old| {
             let mut row = old.clone();
             for (j, e) in &edits {
                 row[*j] = e.eval(&row)?;
             }
+            Ok(row)
+        })
+    }
+
+    pub(super) fn apply_batch(
+        &mut self,
+        ids: &[u64],
+        delete: bool,
+        touched: &mut Vec<u64>,
+        before: &[(usize, Term)],
+        d: &mut diagnostics::Diagnostics,
+        mut updated: impl FnMut(u64, &Row) -> Result<Row>,
+    ) -> Result<Value> {
+        touched.extend_from_slice(ids);
+        let mut changed = 0;
+        for &id in ids {
+            interrupt::check()?;
+            let old = self.rows.get(&id).ok_or("Write target changed during statement")?;
+            let mut row = updated(id, old)?;
             for (i, e) in before {
                 let mut values = row.clone();
                 values.extend_from_slice(old);
@@ -1209,19 +1321,44 @@ impl Table {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Table {
-    pub(crate) fn temporal_type(&self, name: &str) -> Option<u8> {
-        match self
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name))?
-            .kind
-        {
-            DataType::Date => Some(10),
-            DataType::Datetime(_) => Some(12),
-            DataType::Timestamp(..) => Some(7),
-            _ => None,
+    pub(crate) fn wire_type(&self, name: &str) -> Option<WireType> {
+        use DataType::*;
+        let index = self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))?;
+        if let Some(types) = &self.projected_types {
+            return types.get(index).copied();
         }
+        let kind = &self.columns[index].kind;
+        if let Some((min, max)) = numbers::bounds(kind) {
+            let code = match kind {
+                TinyInt(_) | UnsignedTinyInt(_) | Bool | Boolean => 1,
+                SmallInt(_) | UnsignedSmallInt(_) => 2,
+                MediumInt(_) | UnsignedMediumInt(_) => 9,
+                BigInt(_) | UnsignedBigInt(_) => 8,
+                _ => 3,
+            };
+            let length = min.to_string().len().max(max.to_string().len()) as u32;
+            return Some(WireType { unsigned: min == 0, ..WireType::new(code, length) });
+        }
+        Some(match kind {
+            Float(None | Some(0..=24)) => WireType { decimals: 31, ..WireType::new(4, 12) },
+            Float(_) | Double | DoublePrecision => WireType { decimals: 31, ..WireType::new(5, 22) },
+            Decimal(spec) => {
+                let (digits, scale) = precision(*spec).ok()?;
+                // Display length includes the sign and, when present, the point.
+                let length = digits + 1 + u32::from(scale > 0);
+                WireType { decimals: scale as u8, ..WireType::new(246, length) }
+            }
+            Char(_) | Varchar(_) | Text | TinyText | MediumText | LongText
+                if self.definition.is_some() => WireType::new(253, 65535),
+            Date => WireType::new(10, 10),
+            Datetime(fsp) | Timestamp(fsp, _) => {
+                let code = if matches!(kind, Datetime(_)) { 12 } else { 7 };
+                let scale = fsp.unwrap_or(0).min(6) as u32;
+                let length = 19 + scale + u32::from(scale > 0);
+                WireType { decimals: scale as u8, ..WireType::new(code, length) }
+            }
+            _ => return None,
+        })
     }
 }

@@ -132,7 +132,7 @@ impl Database {
                         Text(t.event.clone()),
                         Text(schema::parts(&t.table).1.into()),
                         Text(
-                            if t.before.is_some() {
+                            if !t.before.is_empty() {
                                 "BEFORE"
                             } else {
                                 "AFTER"
@@ -676,9 +676,10 @@ impl Database {
             .next()?
             .trim_start_matches('@')
             .to_ascii_lowercase();
-        if name == "innodb_lock_wait_timeout" && !key.to_ascii_lowercase().starts_with("@@global.")
-        {
-            return Some(Num(self.lock_wait_seconds().into()));
+        if !key.to_ascii_lowercase().starts_with("@@global.") {
+            if let Some(v) = self.session_settings.get(&name) {
+                return Some(v.clone());
+            }
         }
         if let Some(cell) = self.server.variable(&name) {
             return Some(cell);

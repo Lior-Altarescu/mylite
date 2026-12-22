@@ -1,8 +1,10 @@
+pub(crate) mod tuple;
 use super::*;
 use rust_decimal::{Decimal, RoundingStrategy};
 use BinaryOperator as Op;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Cell {
     Null,
     Num(i64),
@@ -24,6 +26,9 @@ pub(crate) type Args<'a> = std::slice::Iter<'a, Value>;
 pub(crate) type Scope = Vec<(String, String)>;
 
 impl Cell {
+    fn insert_id(id: u64) -> Self {
+        i64::try_from(id).map(Num).unwrap_or(Unsigned(id))
+    }
     pub fn json(&self) -> Value {
         match self {
             Null => Value::Null,
@@ -49,12 +54,25 @@ impl Cell {
         match self {
             Null => Ok(None),
             Num(n) => Ok(Some(*n != 0)),
-            Fixed(d) => Ok(Some(!d.is_zero())),
+            Fixed(d) | Real(d) => Ok(Some(!d.is_zero())),
+            Unsigned(n) => Ok(Some(*n != 0)),
+            Sum(n) | Average(n) => Ok(Some(*n != 0)),
+            Wide(n) => Ok(Some(n != &bigdecimal::BigDecimal::from(0))),
+            Text(_) | Collated(_) => numbers::numeric_prefix(self)?.truth(),
             _ => Err("expected numeric condition".into()),
         }
     }
 }
 pub(crate) fn col(scope: &Scope, e: &Expr) -> Result<usize> {
+    match lookup(scope, e)? {
+        Some(index) => Ok(index),
+        None => Err(unknown_column(e)),
+    }
+}
+fn unknown_column(e: &Expr) -> String {
+    format!("1054 42S22 Unknown column '{e}' in 'field list'")
+}
+fn lookup(scope: &Scope, e: &Expr) -> Result<Option<usize>> {
     let (owner, name) = match e {
         Expr::Identifier(i) => (None, &i.value),
         Expr::CompoundIdentifier(ids) if ids.len() == 3 => (Some(&ids[1].value), &ids[2].value),
@@ -70,15 +88,49 @@ pub(crate) fn col(scope: &Scope, e: &Expr) -> Result<usize> {
             },
         ) && n.eq_ignore_ascii_case(name)
     });
-    let (i, _) = hits
-        .next()
-        .ok_or_else(|| format!("1054 42S22 Unknown column '{e}' in 'field list'"))?;
+    let first = hits.next().map(|(i, _)| i);
     require(hits.next().is_none(), "1052 23000 ambiguous column")?;
-    Ok(i)
+    Ok(first)
+}
+
+// A qualified reference cannot skip a nearer binding of the same table alias.
+pub(super) fn owns_name(scope: &Scope, e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(id) => scope.iter().any(|(t, n)|
+            !t.starts_with('\0') && n.eq_ignore_ascii_case(&id.value)),
+        Expr::CompoundIdentifier(ids) if matches!(ids.len(), 2 | 3) => {
+            scope.iter().any(|(t, _)| {
+                let (db, table) = schema::parts(t.trim_start_matches('\0'));
+                table == ids[ids.len() - 2].value && (ids.len() == 2 || db == ids[0].value)
+            })
+        }
+        _ => false,
+    }
+}
+
+impl Database {
+    pub(super) fn query_column(&self, local: &Scope, e: &Expr) -> Result<Term> {
+        if let Some(i) = lookup(local, e)? {
+            return Ok(Field(i));
+        }
+        if !owns_name(local, e) {
+            for (scope, row) in self.outer_rows.iter().rev() {
+                if owns_name(scope, e) {
+                    let i = col(scope, e)?;
+                    return Ok(Const(row[i].clone()));
+                }
+            }
+        }
+        Err(unknown_column(e))
+    }
 }
 #[derive(Clone)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Term {
+    #[cfg_attr(feature = "replication", serde(skip))]
     Dependent(std::rc::Rc<dyn Fn(&[Cell]) -> Result<Cell>>),
+    #[cfg_attr(feature = "replication", serde(skip))]
+    SetInsertId(Box<Term>, std::rc::Rc<std::cell::Cell<Option<u64>>>),
     Clock(String, u32),
     Cast(Box<Term>, DataType),
     Shift(Box<Term>, Box<Term>, String, bool),
@@ -86,15 +138,60 @@ pub(crate) enum Term {
     Case(Vec<(Term, Term)>, Box<Term>),
     Not(Box<Term>),
     In(Box<Term>, Vec<Term>, bool),
+    Quantified(Box<Term>, Op, Vec<Cell>, bool),
+    RowCompare(Vec<Term>, Op, Vec<Term>),
+    RowIn(Vec<Term>, Vec<Vec<Term>>, bool),
     Round(Box<Term>, i32),
     Const(Cell),
     Field(usize),
     IsNull(Box<Term>, bool),
     Binary(Box<Term>, Op, Box<Term>),
+    SimpleCase(Box<Term>, Vec<(Term, Term)>, Box<Term>),
+    Truth(Box<Term>, bool, bool),
 }
 use Term::*;
 impl Term {
     pub fn bind(e: &Expr, s: &Scope, args: &mut Args) -> Result<Self> {
+        Self::bind_query(None, e, s, args)
+    }
+    pub(super) fn bind_query(db: Option<&Database>, e: &Expr, s: &Scope, args: &mut Args) -> Result<Self> {
+        if let Some(db) = db {
+            match e {
+                Expr::AnyOp { .. } | Expr::AllOp { .. }
+                | Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::Subquery(_) => {
+                    return db.subterm(e, s, args);
+                }
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+                    return db.query_column(s, e);
+                }
+                Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("LAST_INSERT_ID") => {
+                    let err = "1582 42000 Incorrect parameter count for LAST_INSERT_ID";
+                    let FunctionArguments::List(list) = &f.args else { return Err(err.into()) };
+                    require(f.over.is_none() && f.filter.is_none() && list.duplicate_treatment.is_none()
+                        && list.clauses.is_empty(), err)?;
+                    return match list.args.as_slice() {
+                        [] => Ok(Const(Cell::insert_id(db.last_insert_id))),
+                        [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] => {
+                            let value = Self::bind_query(Some(db), arg, s, args)?;
+                            Ok(SetInsertId(Box::new(value), db.assigned_id.clone()))
+                        }
+                        _ => Err(err.into()),
+                    };
+                }
+                Expr::Function(f) if f.over.is_none() && f.filter.is_none()
+                    && matches!(&f.args, FunctionArguments::List(a) if a.args.is_empty() && a.clauses.is_empty()) => {
+                    match f.name.to_string().to_ascii_uppercase().as_str() {
+                        "ROW_COUNT" => return Ok(Const(Num(db.row_count))),
+                        "CONNECTION_ID" => return Ok(Const(Num(db.session_id as i64))),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(test) = tuple::bind(e, db, s, args)? {
+            return Ok(test);
+        }
         if let Some(c) = temporal::current(e) {
             return c;
         }
@@ -117,31 +214,34 @@ impl Term {
                 Field(field)
             }
             Expr::Case {
-                operand: None,
+                operand,
                 conditions,
                 results,
                 else_result,
             } => {
+                let operand = operand.as_ref()
+                    .map(|x| Self::bind_query(db, x, s, args)).transpose()?;
                 let mut arms = vec![];
                 for (condition, result) in conditions.iter().zip(results) {
                     arms.push((
-                        Self::bind(condition, s, args)?,
-                        Self::bind(result, s, args)?,
+                        Self::bind_query(db, condition, s, args)?,
+                        Self::bind_query(db, result, s, args)?,
                     ));
                 }
-                Case(
-                    arms,
-                    Box::new(if let Some(other) = else_result {
-                        Self::bind(other, s, args)?
-                    } else {
-                        Const(Null)
-                    }),
-                )
+                let fallback = Box::new(if let Some(other) = else_result {
+                    Self::bind_query(db, other, s, args)?
+                } else {
+                    Const(Null)
+                });
+                match operand {
+                    Some(value) => SimpleCase(Box::new(value), arms, fallback),
+                    None => Case(arms, fallback),
+                }
             }
             Expr::UnaryOp {
                 op: UnaryOperator::Not,
                 expr,
-            } => Not(Box::new(Self::bind(expr, s, args)?)),
+            } => Not(Box::new(Self::bind_query(db, expr, s, args)?)),
             Expr::Function(f)
                 if matches!(
                     f.name.to_string().to_ascii_uppercase().as_str(),
@@ -166,7 +266,7 @@ impl Term {
                     let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = arg else {
                         return Err("expected expression".into());
                     };
-                    terms.push(Self::bind(x, s, args)?);
+                    terms.push(Self::bind_query(db, x, s, args)?);
                 }
                 require(
                     match name.as_str() {
@@ -188,7 +288,7 @@ impl Term {
                     let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = arg else {
                         return Err("expected number".into());
                     };
-                    match Self::bind(x, &vec![], args)?.eval(&[])? {
+                    match Self::bind_query(db, x, &vec![], args)?.eval(&[])? {
                         Num(n) => Ok(n.into()),
                         Fixed(n) => Ok(n),
                         _ => Err("expected number".into()),
@@ -208,23 +308,32 @@ impl Term {
                     return Err("expected ROUND arguments".into());
                 };
                 if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(x))] = list.args.as_slice() {
-                    return Ok(Round(Box::new(Self::bind(x, s, args)?), 0));
+                    return Ok(Round(Box::new(Self::bind_query(db, x, s, args)?), 0));
                 }
                 let [FunctionArg::Unnamed(FunctionArgExpr::Expr(x)), FunctionArg::Unnamed(FunctionArgExpr::Expr(d))] =
                     list.args.as_slice()
                 else {
                     return Err("expected ROUND(expression,scale)".into());
                 };
-                let scale: i32 = d.to_string().parse().map_err(|_| "invalid scale")?;
+                let value = Self::bind_query(db, x, s, args)?;
+                let scale: i32 = if matches!(d, Expr::Value(Literal::Placeholder(_))) {
+                    let scale = args.next().ok_or("missing parameter")?;
+                    if scale.is_null() {
+                        return Ok(Const(Null));
+                    }
+                    scale.as_i64().and_then(|n| n.try_into().ok()).ok_or("invalid scale")?
+                } else {
+                    d.to_string().parse().map_err(|_| "invalid scale")?
+                };
                 require((-65..=28).contains(&scale), "invalid scale")?;
-                Round(Box::new(Self::bind(x, s, args)?), scale)
+                Round(Box::new(value), scale)
             }
             Expr::Cast {
                 expr,
                 data_type,
                 format: None,
                 ..
-            } => Cast(Box::new(Self::bind(expr, s, args)?), data_type.clone()),
+            } => Cast(Box::new(Self::bind_query(db, expr, s, args)?), data_type.clone()),
             Expr::Function(f)
                 if matches!(
                     f.name.to_string().to_ascii_uppercase().as_str(),
@@ -240,8 +349,8 @@ impl Term {
                     return Err("expected date and INTERVAL".into());
                 };
                 Shift(
-                    Box::new(Self::bind(d, s, args)?),
-                    Box::new(Self::bind(&i.value, s, args)?),
+                    Box::new(Self::bind_query(db, d, s, args)?),
+                    Box::new(Self::bind_query(db, &i.value, s, args)?),
                     i.leading_field
                         .as_ref()
                         .ok_or("expected interval unit")?
@@ -274,7 +383,7 @@ impl Term {
                             };
                             return Ok(Const(Text(unit.value.to_ascii_uppercase())));
                         }
-                        Self::bind(x, s, args)
+                        Self::bind_query(db, x, s, args)
                     })
                     .collect::<Result<Vec<_>>>()?;
                 require(
@@ -299,12 +408,12 @@ impl Term {
                     "FLOOR"
                 }
                 .into(),
-                vec![Self::bind(expr, s, args)?],
+                vec![Self::bind_query(db, expr, s, args)?],
             ),
             Expr::Collate { expr, collation } => Func(
                 "COLLATE".into(),
                 vec![
-                    Self::bind(expr, s, args)?,
+                    Self::bind_query(db, expr, s, args)?,
                     Const(Text(single(collation)?.value.to_ascii_lowercase())),
                 ],
             ),
@@ -317,8 +426,8 @@ impl Term {
             } => Func(
                 if *negated { "NOT LIKE" } else { "LIKE" }.into(),
                 vec![
-                    Self::bind(expr, s, args)?,
-                    Self::bind(pattern, s, args)?,
+                    Self::bind_query(db, expr, s, args)?,
+                    Self::bind_query(db, pattern, s, args)?,
                     Const(Text(escape_char.clone().unwrap_or_else(|| "\\".into()))),
                 ],
             ),
@@ -328,9 +437,9 @@ impl Term {
                 substring_for,
                 ..
             } => {
-                let mut a = vec![Self::bind(expr, s, args)?, Self::bind(start, s, args)?];
+                let mut a = vec![Self::bind_query(db, expr, s, args)?, Self::bind_query(db, start, s, args)?];
                 if let Some(len) = substring_for {
-                    a.push(Self::bind(len, s, args)?);
+                    a.push(Self::bind_query(db, len, s, args)?);
                 }
                 Func("SUBSTRING".into(), a)
             }
@@ -339,14 +448,14 @@ impl Term {
                 trim_where: None,
                 trim_what: None,
                 trim_characters: None,
-            } => Func("TRIM".into(), vec![Self::bind(expr, s, args)?]),
+            } => Func("TRIM".into(), vec![Self::bind_query(db, expr, s, args)?]),
             Expr::BinaryOp {
                 left,
                 op: Op::Modulo,
                 right,
             } => Func(
                 "MOD".into(),
-                vec![Self::bind(left, s, args)?, Self::bind(right, s, args)?],
+                vec![Self::bind_query(db, left, s, args)?, Self::bind_query(db, right, s, args)?],
             ),
             Expr::Between {
                 expr,
@@ -354,16 +463,16 @@ impl Term {
                 low,
                 high,
             } => {
-                let value = Self::bind(expr, s, args)?;
+                let value = Self::bind_query(db, expr, s, args)?;
                 let lo = Binary(
                     Box::new(value.clone()),
                     Op::GtEq,
-                    Box::new(Self::bind(low, s, args)?),
+                    Box::new(Self::bind_query(db, low, s, args)?),
                 );
                 let hi = Binary(
                     Box::new(value),
                     Op::LtEq,
-                    Box::new(Self::bind(high, s, args)?),
+                    Box::new(Self::bind_query(db, high, s, args)?),
                 );
                 let range = Binary(Box::new(lo), Op::And, Box::new(hi));
                 if *negated {
@@ -377,13 +486,13 @@ impl Term {
                 list,
                 negated,
             } => In(
-                Box::new(Self::bind(expr, s, args)?),
+                Box::new(Self::bind_query(db, expr, s, args)?),
                 list.iter()
-                    .map(|e| Self::bind(e, s, args))
+                    .map(|e| Self::bind_query(db, e, s, args))
                     .collect::<Result<Vec<_>>>()?,
                 *negated,
             ),
-            Expr::Nested(x) => return Self::bind(x, s, args),
+            Expr::Nested(x) => return Self::bind_query(db, x, s, args),
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => Field(col(s, e)?),
             Expr::Value(v) => Const(match v {
                 Literal::Null => Null,
@@ -423,9 +532,15 @@ impl Term {
                 }
                 _ => return Err("unsupported literal".into()),
             }),
+            Expr::IsTrue(x) | Expr::IsFalse(x) | Expr::IsNotTrue(x) | Expr::IsNotFalse(x) => Truth(
+                Box::new(Self::bind_query(db, x, s, args)?),
+                matches!(e, Expr::IsTrue(_) | Expr::IsNotTrue(_)),
+                matches!(e, Expr::IsNotTrue(_) | Expr::IsNotFalse(_)),
+            ),
+            Expr::IsUnknown(x) | Expr::IsNotUnknown(x) |
             Expr::IsNull(x) | Expr::IsNotNull(x) => IsNull(
-                Box::new(Self::bind(x, s, args)?),
-                matches!(e, Expr::IsNotNull(_)),
+                Box::new(Self::bind_query(db, x, s, args)?),
+                matches!(e, Expr::IsNotNull(_) | Expr::IsNotUnknown(_)),
             ),
             Expr::UnaryOp {
                 op: UnaryOperator::Minus,
@@ -439,7 +554,7 @@ impl Term {
             } => Binary(
                 Box::new(Const(Num(0))),
                 Op::Minus,
-                Box::new(Self::bind(expr, s, args)?),
+                Box::new(Self::bind_query(db, expr, s, args)?),
             ),
             Expr::BinaryOp {
                 left,
@@ -448,13 +563,33 @@ impl Term {
             } => {
                 let extract = Func(
                     "JSON_EXTRACT".into(),
-                    vec![Self::bind(left, s, args)?, Self::bind(right, s, args)?],
+                    vec![Self::bind_query(db, left, s, args)?, Self::bind_query(db, right, s, args)?],
                 );
                 if *op == Op::LongArrow {
                     Func("JSON_UNQUOTE".into(), vec![extract])
                 } else {
                     extract
                 }
+            }
+            Expr::BinaryOp { left, op: op @ (Op::Plus | Op::Minus), right }
+                if matches!(&**right, Expr::Interval(_)) || (*op == Op::Plus && matches!(&**left, Expr::Interval(_))) =>
+            {
+                // Bind in source order even for INTERVAL ? DAY + ?.
+                let (date, amount, interval) = match (&**left, &**right) {
+                    (d, Expr::Interval(i)) => {
+                        let date = Self::bind_query(db, d, s, args)?;
+                        let amount = Self::bind_query(db, &i.value, s, args)?;
+                        (date, amount, i)
+                    }
+                    (Expr::Interval(i), d) => {
+                        let amount = Self::bind_query(db, &i.value, s, args)?;
+                        let date = Self::bind_query(db, d, s, args)?;
+                        (date, amount, i)
+                    }
+                    _ => unreachable!(),
+                };
+                Shift(Box::new(date), Box::new(amount),
+                    interval.leading_field.as_ref().ok_or("expected interval unit")?.to_string(), *op == Op::Minus)
             }
             Expr::BinaryOp { left, op, right } => {
                 require(
@@ -479,21 +614,51 @@ impl Term {
                     "unsupported operator",
                 )?;
                 Binary(
-                    Box::new(Self::bind(left, s, args)?),
+                    Box::new(Self::bind_query(db, left, s, args)?),
                     op.clone(),
-                    Box::new(Self::bind(right, s, args)?),
+                    Box::new(Self::bind_query(db, right, s, args)?),
                 )
             }
             _ => return Err(format!("unsupported expression {e}")),
         })
     }
     pub fn eval(&self, row: &[Cell]) -> Result<Cell> {
+        interrupt::check()?;
         match self {
             Dependent(f) => f(row),
+            SetInsertId(term, slot) => {
+                let value = term.eval(row)?;
+                if value == Null {
+                    slot.set(Some(0));
+                    return Ok(Null);
+                }
+                let n = numbers::numeric_prefix(&value)?.big()?
+                    .with_scale_round(0, bigdecimal::RoundingMode::HalfUp)
+                    .to_plain_string().parse::<i128>().map_err(|_| "1690 22003 Insert id out of range")?;
+                require((i64::MIN as i128..=u64::MAX as i128).contains(&n), "1690 22003 Insert id out of range")?;
+                let id = n as u64;
+                slot.set(Some(id));
+                Ok(Cell::insert_id(id))
+            }
             Clock(n, p) => Ok(temporal::current_value(n, *p)),
             Cast(v, kind) => table::cast(v.eval(row)?, kind),
             Shift(d, n, unit, sub) => temporal::interval(d.eval(row)?, n.eval(row)?, unit, *sub),
             Not(x) => Ok(x.eval(row)?.truth()?.map_or(Null, |b| Num(i64::from(!b)))),
+            Truth(x, expected, negated) => {
+                let matched = x.eval(row)?.truth()? == Some(*expected);
+                Ok(Num(i64::from(matched ^ negated)))
+            }
+            SimpleCase(x, arms, other) => {
+                let operand = x.eval(row)?;
+                if operand != Null {
+                    for (test, value) in arms {
+                        if equivalent(&operand, &test.eval(row)?)? {
+                            return value.eval(row);
+                        }
+                    }
+                }
+                other.eval(row)
+            }
             Case(arms, other) => {
                 for (test, value) in arms {
                     if test.matches(row)? {
@@ -608,7 +773,7 @@ impl Term {
                     },
                     "NULLIF" => {
                         let other = args[1].eval(row)?;
-                        Ok(if equivalent(&value, &other) {
+                        Ok(if equivalent(&value, &other)? {
                             Null
                         } else {
                             value
@@ -644,7 +809,8 @@ impl Term {
                     *s as u32,
                     RoundingStrategy::MidpointAwayFromZero,
                 ))),
-                Wide(n) => {
+                v @ (Wide(_) | Sum(_) | Average(_)) => {
+                    let n = v.big()?;
                     let scale = (*s as i64).min(n.fractional_digit_count());
                     Ok(Wide(
                         n.with_scale_round(scale, bigdecimal::RoundingMode::HalfUp),
@@ -653,15 +819,47 @@ impl Term {
                 v @ (Null | Num(_) | Unsigned(_)) => Ok(v),
                 _ => Err("numeric argument required".into()),
             },
+            Quantified(lhs, op, values, all) => {
+                // ANY stops at the first true comparison and ALL at the first
+                // false one. NULL matters only if no comparison decides it.
+                let probe = lhs.eval(row)?;
+                let test = Binary(Box::new(Field(0)), op.clone(), Box::new(Field(1)));
+                let mut pair = [probe, Null];
+                let mut unknown = false;
+                for value in values {
+                    pair[1] = value.clone();
+                    match test.eval(&pair)? {
+                        Null => unknown = true,
+                        Num(n) if (n != 0) != *all => return Ok(Num(n)),
+                        _ => {}
+                    }
+                }
+                Ok(if unknown { Null } else { Num(i64::from(*all)) })
+            }
+            RowCompare(a, op, b) => tuple::compare(a, op, b, row),
+            RowIn(lhs, list, negated) => {
+                let mut unknown = false;
+                for rhs in list {
+                    match tuple::compare(lhs, &Op::Eq, rhs, row)? {
+                        Num(1) => return Ok(Num(i64::from(!negated))),
+                        Null => unknown = true,
+                        _ => {}
+                    }
+                }
+                Ok(if unknown { Null } else { Num(i64::from(*negated)) })
+            }
             In(x, list, negated) => {
                 let lhs = x.eval(row)?;
+                if list.is_empty() {
+                    return Ok(Num(i64::from(*negated)));
+                }
                 if lhs == Null {
                     return Ok(Null);
                 }
                 let mut unknown = false;
                 for term in list {
                     let rhs = term.eval(row)?;
-                    if equivalent(&rhs, &lhs) {
+                    if equivalent(&rhs, &lhs)? {
                         return Ok(Num(i64::from(!negated)));
                     }
                     unknown |= rhs == Null;
@@ -677,41 +875,35 @@ impl Term {
             Field(i) => Ok(row[*i].clone()),
             IsNull(x, neg) => Ok(Num(((x.eval(row)? == Null) ^ neg) as i64)),
             Binary(l, op, r) => {
-                let (mut a, mut b) = collation::pair(l.eval(row)?, r.eval(row)?);
-                let textual = |v: &Cell| matches!(v, Text(_) | Collated(_));
-                let numeric =
-                    |v: &Cell| matches!(v, Num(_) | Unsigned(_) | Fixed(_) | Real(_) | Wide(_));
-                if textual(&a) && numeric(&b)
-                    || textual(&b) && numeric(&a)
-                    || matches!(
-                        op,
-                        Op::Plus | Op::Minus | Op::Multiply | Op::Divide | Op::MyIntegerDivide
-                    ) && (textual(&a) || textual(&b))
-                {
-                    a = numbers::numeric_prefix(&a)?;
-                    b = numbers::numeric_prefix(&b)?;
-                }
-                let approximate = matches!(a, Real(_)) || matches!(b, Real(_));
-                if *op == Op::Spaceship {
-                    return Ok(Num(equivalent(&a, &b) as i64));
-                }
-                if *op == Op::Xor {
-                    return Ok(match (a.truth()?, b.truth()?) {
-                        (Some(x), Some(y)) => Num((x ^ y) as i64),
-                        _ => Null,
-                    });
-                }
+                let a = l.eval(row)?;
                 if matches!(op, Op::And | Op::Or) {
-                    let (x, y) = (a.truth()?, b.truth()?);
                     let decisive = *op == Op::Or;
-                    return Ok(if x == Some(decisive) || y == Some(decisive) {
-                        Num(decisive as i64)
+                    let x = a.truth()?;
+                    if x == Some(decisive) {
+                        return Ok(Num(i64::from(decisive)));
+                    }
+                    let y = r.eval(row)?.truth()?;
+                    return Ok(if y == Some(decisive) {
+                        Num(i64::from(decisive))
                     } else if x.is_none() || y.is_none() {
                         Null
                     } else {
-                        Num(!decisive as i64)
+                        Num(i64::from(!decisive))
                     });
                 }
+                let b = r.eval(row)?;
+                if *op == Op::Spaceship {
+                    return Ok(Num(i64::from(equivalent(&a, &b)?)));
+                }
+                if *op == Op::Xor {
+                    return Ok(match (a.truth()?, b.truth()?) {
+                        (Some(x), Some(y)) => Num(i64::from(x ^ y)),
+                        _ => Null,
+                    });
+                }
+                let arithmetic = matches!(op, Op::Plus | Op::Minus | Op::Multiply | Op::Divide | Op::MyIntegerDivide);
+                let (a, b) = operands(a, b, arithmetic)?;
+                let approximate = matches!(a, Real(_)) || matches!(b, Real(_));
                 if a == Null || b == Null {
                     return Ok(Null);
                 }
@@ -813,11 +1005,15 @@ impl Term {
     pub fn references(&self, i: usize) -> bool {
         match self {
             Func(_, args) => args.iter().any(|v| v.references(i)),
-            Cast(x, _) | Not(x) => x.references(i),
+            Cast(x, _) | Not(x) | Truth(x, ..) | SetInsertId(x, _) => x.references(i),
             Shift(d, n, _, _) => d.references(i) || n.references(i),
-            Case(arms, other) => {
+            SimpleCase(x, ..) if x.references(i) => true,
+            Case(arms, other) | SimpleCase(_, arms, other) => {
                 other.references(i) || arms.iter().any(|(a, b)| a.references(i) || b.references(i))
             }
+            Quantified(lhs, ..) => lhs.references(i),
+            RowCompare(a, _, b) => a.iter().chain(b).any(|v| v.references(i)),
+            RowIn(a, list, _) => a.iter().chain(list.iter().flatten()).any(|v| v.references(i)),
             In(x, list, _) => x.references(i) || list.iter().any(|v| v.references(i)),
             Field(j) => *j == i,
             Dependent(_) => true,
@@ -846,12 +1042,25 @@ pub(crate) fn predicate(e: Option<&Expr>, s: &Scope, args: &mut Args) -> Result<
     e.map_or(Ok(Const(Num(1))), |x| Term::bind(x, s, args))
 }
 
-fn equivalent(a: &Cell, b: &Cell) -> bool {
-    match (a, b) {
-        (Num(n), Fixed(d) | Real(d)) | (Fixed(d) | Real(d), Num(n)) => Decimal::from(*n) == *d,
-        _ => {
-            let (x, y) = collation::pair(a.clone(), b.clone());
-            x == y
-        }
+fn numeric(value: &Cell) -> bool {
+    matches!(value, Num(_) | Unsigned(_) | Fixed(_) | Real(_) | Wide(_) | Sum(_) | Average(_))
+}
+
+// String pairs retain their collation. A numeric comparison instead consumes
+// the numeric prefix of a string, independently of which side it appears on.
+fn operands(a: Cell, b: Cell, arithmetic: bool) -> Result<(Cell, Cell)> {
+    let text = |v: &Cell| matches!(v, Text(_) | Collated(_));
+    if text(&a) && (arithmetic || numeric(&b)) || text(&b) && (arithmetic || numeric(&a)) {
+        Ok((numbers::numeric_prefix(&a)?, numbers::numeric_prefix(&b)?))
+    } else {
+        Ok(collation::pair(a, b))
     }
+}
+
+fn equivalent(a: &Cell, b: &Cell) -> Result<bool> {
+    let (x, y) = operands(a.clone(), b.clone(), false)?;
+    if numeric(&x) && numeric(&y) && std::mem::discriminant(&x) != std::mem::discriminant(&y) {
+        return Ok(x.big()? == y.big()?);
+    }
+    Ok(x == y)
 }

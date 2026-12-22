@@ -18,3 +18,20 @@ export class MyLiteDBContainer {
   withInitSql(sql: string): this;
   start(options?: ServerOptions): Promise<MyLiteDBServer>;
 }
+
+export class MyLiteDBClusterTestkit {
+  private constructor();
+  static start(options?: ClusterOptions): Promise<MyLiteDBClusterTestkit>;
+  readonly cluster: MyLiteDBCluster;
+  readonly masterTestkit: MyLiteDBServer;
+  readonly coMasterTestkit: MyLiteDBServer | undefined;
+  readonly replicaTestkit: MyLiteDBServer;
+  readonly slaveTestkit: MyLiteDBServer;
+  reset(): Promise<void>;
+  resetReplications(): Promise<void>;
+  stop(): Promise<void>;
+}
+export function withClusterTestkit<T>(
+  fn: (kit: MyLiteDBClusterTestkit) => T | Promise<T>,
+  options?: ClusterOptions,
+): Promise<T>;

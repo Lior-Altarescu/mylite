@@ -1,4 +1,6 @@
+mod maintenance;
 mod roles;
+mod settings;
 // Per-instance server state. Only committed accounts travel with replication.
 // Connection activity and configuration remain local to a server.
 use super::*;
@@ -11,10 +13,30 @@ use std::{
     rc::{Rc, Weak},
 };
 use syntax::word;
+
+// Identify the actual write node, even when a nested SELECT mentions a table
+// with the same name. Other relation nodes in these statements are reads.
+fn mutation_source(stmt: &Statement, relation: &ObjectName) -> bool {
+    let (from, set, delete) = match stmt {
+        Statement::Update { table, assignments, .. } => (table, Some(assignments.as_slice()), &[][..]),
+        Statement::Delete(d) => match &d.from {
+            FromTable::WithFromKeyword(tables) if tables.len() == 1 => (&tables[0], None, d.tables.as_slice()),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    for (index, factor) in multi::factors(from).enumerate() {
+        if matches!(factor, TableFactor::Table { name, .. } if std::ptr::eq(name, relation)) {
+            return !multi::target(index, factor, set, delete);
+        }
+    }
+    true
+}
 use Cell::{Null, Num, Text};
 type Account = (String, String);
 type Scope = (String, String);
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 struct User {
     roles: BTreeMap<Account, bool>,
     defaults: BTreeSet<Account>,
@@ -37,6 +59,9 @@ impl User {
 }
 #[derive(Default)]
 struct Activity {
+    metadata: BTreeMap<String, bool>,
+    pending: Option<(String, String)>,
+    tables: BTreeMap<String, bool>,
     questions: i64,
     commands: BTreeMap<&'static str, u64>,
     id: u32,
@@ -47,9 +72,13 @@ struct Activity {
 }
 #[derive(Default)]
 struct State {
+    #[cfg(not(target_arch = "wasm32"))]
+    path: Option<std::path::PathBuf>,
     users: BTreeMap<Account, User>,
     generation: u64,
     vars: BTreeMap<String, Cell>,
+    persisted: BTreeMap<String, Cell>,
+    boot: BTreeMap<String, Cell>,
     sessions: Vec<Weak<RefCell<Activity>>>,
     connections: i64,
     questions: i64,
@@ -67,18 +96,11 @@ pub(super) struct Server {
 impl Default for Server {
     fn default() -> Self {
         let mut s = State::default();
-        for (name, value) in [
-            ("read_only", 0),
-            ("super_read_only", 0),
-            ("sync_binlog", 1),
-            ("server_id", 1),
-            ("port", 3306),
-            ("max_connections", 151),
-            ("innodb_lock_wait_timeout", 50),
-            ("innodb_flush_log_at_trx_commit", 1),
-        ] {
-            s.vars.insert(name.into(), Num(value));
+        for &(k, v, ..) in settings::SETTINGS {
+            s.vars.insert(k.into(), Num(v));
         }
+        s.vars.insert("server_id".into(), Num(1));
+        s.vars.insert("port".into(), Num(3306));
         let mut root = User::default();
         root.grants
             .entry(("*".into(), "*".into()))
@@ -109,6 +131,8 @@ impl Server {
         Self {
             state: Rc::new(RefCell::new(State {
                 vars: s.vars.clone(),
+                persisted: s.persisted.clone(),
+                boot: s.boot.clone(),
                 users: s.users.clone(),
                 generation: s.generation,
                 ..Default::default()
@@ -154,6 +178,12 @@ impl Server {
         a.id = db.session_id;
         a.db = db.schema().into();
         a.transaction = db.transaction.is_some();
+        if !a.transaction {
+            a.metadata.clear()
+        }
+        if db.blocker.is_none() {
+            a.pending = None
+        }
         a.waiting = db.blocker;
         a.user = self.account.as_ref().map_or("root", |x| &x.0).into();
     }
@@ -201,19 +231,16 @@ pub(super) fn handles(t: &[Token]) -> bool {
             kw(t, 1) == "USER" || kw(t, 1) == "ROLE" && kw(t, 0) != "ALTER"
         }
         "GRANT" | "REVOKE" => true,
+        "LOCK" | "UNLOCK" => kw(t, 1) == "TABLES",
+        "ANALYZE" => kw(t, 1) == "TABLE",
+        "RESET" => kw(t, 1) == "PERSIST",
         "FLUSH" => kw(t, 1) == "PRIVILEGES",
-        "SET" => {
-            matches!(
-                kw(t, 1).as_str(),
-                "ROLE"
-                    | "DEFAULT"
-                    | "GLOBAL"
-                    | "@@GLOBAL"
-                    | "INNODB_LOCK_WAIT_TIMEOUT"
-                    | "@@INNODB_LOCK_WAIT_TIMEOUT"
-            ) || (kw(t, 1) == "SESSION" && kw(t, 2) == "INNODB_LOCK_WAIT_TIMEOUT")
-                || (kw(t, 1) == "@@SESSION" && kw(t, 3) == "INNODB_LOCK_WAIT_TIMEOUT")
-        }
+        "SET" => match kw(t, 1).as_str() {
+            "GLOBAL" | "@@GLOBAL" | "ROLE" | "DEFAULT" | "PERSIST" | "PERSIST_ONLY" => true,
+            "SESSION" | "LOCAL" => settings::session(&kw(t, 2)),
+            "@@SESSION" | "@@LOCAL" => settings::session(&kw(t, 3)),
+            k => settings::session(k),
+        },
         "SHOW" => {
             matches!(kw(t, 1).as_str(), "GRANTS" | "STATUS" | "PROCESSLIST")
                 || matches!(kw(t, 1).as_str(), "GLOBAL" | "SESSION" | "LOCAL")
@@ -251,20 +278,44 @@ fn pattern(v: &str, p: &str) -> bool {
     ok[lower.len()]
 }
 impl Database {
+    pub fn reload_persisted(&self) {
+        let mut s = self.server.state.borrow_mut();
+        let boot = s.boot.clone();
+        s.vars.extend(boot);
+        let persisted = s.persisted.clone();
+        s.vars.extend(persisted);
+        if s.vars.get("super_read_only") == Some(&Num(1)) {
+            s.vars.insert("read_only".into(), Num(1));
+        }
+    }
+    pub fn execution_limit_ms(&self) -> u32 {
+        match self.session_value("max_execution_time") {
+            Some(Num(n)) => n as u32,
+            _ => 0,
+        }
+    }
+    pub fn deadlock_detection(&self) -> bool {
+        self.server.variable("innodb_deadlock_detect") != Some(Num(0))
+    }
+    pub fn identity_for_wire(&self) -> String {
+        self.server.identity()
+    }
     pub fn lock_wait_seconds(&self) -> u32 {
-        self.lock_timeout.unwrap_or_else(|| {
-            match self.server.variable("innodb_lock_wait_timeout") {
-                Some(Num(n)) => n as u32,
-                _ => 50,
-            }
-        })
+        let name = if self.server.activity.borrow().pending.is_some() {
+            "lock_wait_timeout"
+        } else {
+            "innodb_lock_wait_timeout"
+        };
+        match self.session_value(name) {
+            Some(Num(n)) => n as u32,
+            _ => 50,
+        }
     }
     pub fn monitor_replication(&self) -> bool {
         self.server.permits("REPLICATION CLIENT", "*", "*")
     }
     pub fn end_wait(&mut self) {
         self.blocker = None;
-        self.server.reset_roles();
         self.server.observe(self);
     }
     pub fn is_admin(&self) -> bool {
@@ -309,6 +360,7 @@ impl Database {
             | Rollback { .. }
             | Savepoint { .. }
             | ReleaseSavepoint { .. }
+            | SetTransaction { .. }
             | SetVariable { .. }
             | ShowVariables { .. } => return Ok(()),
             Use(_) => {
@@ -333,7 +385,12 @@ impl Database {
         }
         let mut count = 0;
         let check = visit_relations(stmt, |n| {
-            count += 1;
+            let action = if mutation_source(stmt, n) {
+                "SELECT"
+            } else {
+                count += 1;
+                action
+            };
             let d = if n.0.len() == 2 {
                 &n.0[0].value
             } else {
@@ -353,7 +410,8 @@ impl Database {
             }
         });
         require(
-            check.is_continue() && (action == "SELECT" || count == 1),
+            check.is_continue() && (action == "SELECT" || count == 1
+                || (count > 1 && matches!(stmt, Update { .. } | Delete(_)))),
             "1142 42000 Command denied for table",
         )
     }
@@ -382,6 +440,9 @@ impl Database {
     pub(super) fn admin(&mut self, t: &[Token], arrays: bool) -> Result<Value> {
         let op = kw(t, 0);
         let kind = kw(t, 1);
+        if matches!(op.as_str(), "LOCK" | "UNLOCK" | "ANALYZE") {
+            return self.maintenance(t, arrays);
+        }
         if matches!(op.as_str(), "GRANT" | "REVOKE")
             && !t.iter().any(|v| v.to_string().eq_ignore_ascii_case("ON"))
             || matches!(op.as_str(), "CREATE" | "DROP" | "SET") && kind == "ROLE"
@@ -392,20 +453,46 @@ impl Database {
         if op == "SHOW" {
             return self.show_admin(t, arrays);
         }
-        if op == "SET" && !matches!(kind.as_str(), "GLOBAL" | "@@GLOBAL") {
+        if op == "RESET" {
+            require(self.is_admin(), DENIED)?;
+            let optional = kw(t, 2) == "IF" && kw(t, 3) == "EXISTS";
+            let mut state = self.server.state.borrow_mut();
+            let mut next = state.persisted.clone();
+            match &t[if optional { 4 } else { 2 }..] {
+                [] if !optional => next.clear(),
+                [k] => {
+                    let key = atom(k)?.to_ascii_lowercase();
+                    require(
+                        next.remove(&key).is_some() || optional,
+                        "3615 HY000 Variable does not exist in persisted config",
+                    )?;
+                }
+                _ => return Err(INVALID.into()),
+            }
+            state.persist(next)?;
+            return Ok(json!({"affectedRows":0}));
+        }
+        if op == "SET"
+            && !matches!(
+                kind.as_str(),
+                "GLOBAL" | "@@GLOBAL" | "PERSIST" | "PERSIST_ONLY"
+            )
+        {
             let offset = match kind.as_str() {
-                "SESSION" => 2,
-                "@@SESSION" => 3,
+                "SESSION" | "LOCAL" => 2,
+                "@@SESSION" | "@@LOCAL" => 3,
                 _ => 1,
             };
-            let [_, Token::Eq, v] = &t[offset..] else {
+            let [k, Token::Eq, v] = &t[offset..] else {
                 return Err(INVALID.into());
             };
-            let n = atom(v)?
-                .parse::<u32>()
-                .map_err(|_| "1231 42000 Invalid timeout")?;
-            require((1..=1073741824).contains(&n), "1231 42000 Invalid timeout")?;
-            self.lock_timeout = Some(n);
+            let key = atom(k)?.trim_start_matches('@').to_ascii_lowercase();
+            let val = if word(v) == "DEFAULT" {
+                self.server.variable(&key).ok_or(INVALID)?
+            } else {
+                Num(settings::parse(&key, &atom(v)?.to_ascii_uppercase())?)
+            };
+            self.session_settings.insert(key, val);
             return Ok(json!({"affectedRows":0}));
         }
         let delegate = matches!(op.as_str(), "GRANT" | "REVOKE");
@@ -503,6 +590,7 @@ impl Database {
                             | "ALTER"
                             | "DROP"
                             | "PROCESS"
+                            | "LOCK TABLES"
                             | "REPLICATION SLAVE"
                             | "REPLICATION CLIENT"
                             | "CONNECTION_ADMIN"
@@ -573,7 +661,8 @@ impl Database {
         Ok(json!({"affectedRows":0}))
     }
     fn set_global(&self, t: &[Token]) -> Result<Value> {
-        let start = if kw(t, 1) == "GLOBAL" {
+        let mode = kw(t, 1);
+        let start = if mode != "@@GLOBAL" {
             2
         } else {
             require(t.get(2) == Some(&Token::Period), INVALID)?;
@@ -584,26 +673,19 @@ impl Database {
         };
         let key = atom(k)?.to_ascii_lowercase();
         let raw = atom(v)?.to_ascii_uppercase();
-        let max = match key.as_str() {
-            "read_only" | "super_read_only" => 1,
-            "sync_binlog" => u32::MAX as i64,
-            "innodb_flush_log_at_trx_commit" => 2,
-            "max_connections" => 100000,
-            "innodb_lock_wait_timeout" => 1073741824,
-            _ => return Err("1193 HY000 Unknown or immutable global variable".into()),
-        };
-        let value = match raw.as_str() {
-            "ON" | "TRUE" if max == 1 => 1,
-            "OFF" | "FALSE" if max == 1 => 0,
-            _ => raw.parse::<i64>().map_err(|_| "1231 42000 Invalid value")?,
-        };
-        require(
-            (0..=max).contains(&value)
-                && (!matches!(key.as_str(), "max_connections" | "innodb_lock_wait_timeout")
-                    || value > 0),
-            "1231 42000 Invalid global variable value",
-        )?;
+        let value = settings::parse(&key, &raw)?;
         let mut s = self.server.state.borrow_mut();
+        if let Some(original) = s.vars.get(&key).cloned() {
+            s.boot.entry(key.clone()).or_insert(original);
+        }
+        if mode.starts_with("PERSIST") {
+            let mut next = s.persisted.clone();
+            next.insert(key.clone(), Num(value));
+            s.persist(next)?;
+            if mode == "PERSIST_ONLY" {
+                return Ok(json!({"affectedRows":0}));
+            }
+        }
         if key == "super_read_only" && value == 1 {
             s.vars.insert("read_only".into(), Num(1));
         }
@@ -620,6 +702,10 @@ impl Database {
                     key,
                     "read_only"
                         | "super_read_only"
+                        | "slow_query_log"
+                        | "general_log"
+                        | "innodb_print_all_deadlocks"
+                        | "innodb_deadlock_detect"
                         | "autocommit"
                         | "foreign_key_checks"
                         | "unique_checks"
@@ -819,7 +905,9 @@ impl Database {
                     ),
                     Num(0),
                     Text(
-                        if a.waiting.is_some() {
+                        if a.pending.is_some() {
+                            "Waiting for table metadata lock"
+                        } else if a.waiting.is_some() {
                             "Waiting for row lock"
                         } else {
                             ""
@@ -1049,6 +1137,66 @@ impl Database {
                         .collect(),
                 )
             }
+            "performance_schema.metadata_locks" => {
+                let mut rows = vec![];
+                for session in s.sessions.iter().filter_map(Weak::upgrade) {
+                    let a = session.borrow();
+                    if !self.server.permits("PROCESS", "*", "*") && a.id != self.session_id {
+                        continue;
+                    }
+                    let mut push = |name: &str, kind: &str, duration: &str, status: &str| {
+                        let (db, table) = schema::parts(name);
+                        rows.push(vec![
+                            Text("TABLE".into()),
+                            Text(db.into()),
+                            Text(table.into()),
+                            Text(kind.into()),
+                            Text(duration.into()),
+                            Text(status.into()),
+                            Num(a.id as i64),
+                        ])
+                    };
+                    for (name, write) in &a.metadata {
+                        push(
+                            name,
+                            if *write {
+                                "SHARED_WRITE"
+                            } else {
+                                "SHARED_READ"
+                            },
+                            "TRANSACTION",
+                            "GRANTED",
+                        )
+                    }
+                    for (name, write) in &a.tables {
+                        push(
+                            name,
+                            if *write {
+                                "SHARED_NO_READ_WRITE"
+                            } else {
+                                "SHARED_READ_ONLY"
+                            },
+                            "EXPLICIT",
+                            "GRANTED",
+                        )
+                    }
+                    if let Some((name, kind)) = &a.pending {
+                        push(name, kind, "TRANSACTION", "PENDING")
+                    }
+                }
+                (
+                    &[
+                        "OBJECT_TYPE",
+                        "OBJECT_SCHEMA",
+                        "OBJECT_NAME",
+                        "LOCK_TYPE",
+                        "LOCK_DURATION",
+                        "LOCK_STATUS",
+                        "OWNER_THREAD_ID",
+                    ],
+                    rows,
+                )
+            }
             "performance_schema.threads" => (
                 &[
                     "THREAD_ID",
@@ -1109,6 +1257,26 @@ impl Database {
                     })
                     .collect(),
             ),
+            "performance_schema.persisted_variables" => {
+                require(
+                    self.is_admin()
+                        || self.server.permits(
+                            "SELECT",
+                            "performance_schema",
+                            "persisted_variables",
+                        ),
+                    DENIED,
+                )?;
+                (
+                    &["VARIABLE_NAME", "VARIABLE_VALUE"],
+                    s.persisted
+                        .iter()
+                        .map(|(k, v)| {
+                            vec![Text(k.clone()), Text(Self::variable_text(k, v.clone()))]
+                        })
+                        .collect(),
+                )
+            }
             "performance_schema.global_status" | "performance_schema.session_status" => (
                 &["VARIABLE_NAME", "VARIABLE_VALUE"],
                 s.status(
@@ -1232,8 +1400,23 @@ impl Database {
             )?
         }
 
+        if let Some(Num(limit)) = s.vars.get("max_user_connections") {
+            if *limit > 0 && !u.permits("CONNECTION_ADMIN", "*", "*") {
+                let count = s
+                    .sessions
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|a| a.borrow().user == name)
+                    .count();
+                require(
+                    count < *limit as usize,
+                    "1203 42000 Too many user connections",
+                )?;
+            }
+        }
         self.server.account = Some(k.clone());
         drop(s);
+        self.inherit_variables();
         self.server.reset_roles();
         self.server.observe(self);
         Ok(())
@@ -1241,8 +1424,16 @@ impl Database {
     pub fn set_replica_role(&self, read_only: bool) {
         let mut state = self.server.state.borrow_mut();
         for k in ["super_read_only", "read_only"] {
+            state.boot.insert(k.into(), Num(read_only.into()));
             state.vars.insert(k.into(), Num(read_only.into()));
         }
+    }
+    pub fn set_hostname(&self, name: &str) {
+        self.server
+            .state
+            .borrow_mut()
+            .vars
+            .insert("hostname".into(), Text(name.into()));
     }
     pub fn set_instance_id(&self, id: &str) {
         let mut s = self.server.state.borrow_mut();
@@ -1293,7 +1484,7 @@ impl Database {
 }
 // MySqlDialect consumes the opening quote in @'host' as an identifier byte.
 // Separate the delimiter only outside SQL strings and quoted identifiers.
-pub(super) fn separate_host(sql: &str) -> String {
+pub fn separate_host(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
     let mut quote = None;
@@ -1314,4 +1505,58 @@ pub(super) fn separate_host(sql: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(feature = "replication")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Committed {
+    schemas: rpds::RedBlackTreeSet<String>,
+    tables: Tree<String, Table>,
+    views: Tree<String, Box<Query>>,
+    triggers: Tree<String, program::Trigger>,
+    routines: Tree<String, (usize, Term)>,
+    procedures: Tree<String, program::Program>,
+    accounts: BTreeMap<Account, User>,
+    generation: u64,
+}
+#[cfg(feature = "replication")]
+impl Database {
+    pub fn export_commit(&self) -> Result<Vec<u8>> {
+        let db = self.fork();
+        let s = db.server.state.borrow();
+        let image = Committed {
+            schemas: db.schemas,
+            tables: db.tables,
+            views: db.views,
+            triggers: db.triggers,
+            routines: db.routines,
+            procedures: db.procedures,
+            accounts: s.users.clone(),
+            generation: s.generation,
+        };
+        rmp_serde::to_vec(&image).map_err(|_| "Cannot encode committed image".into())
+    }
+    pub fn import_commit(&mut self, data: &[u8], local_admin: &str) -> Result<()> {
+        let mut image: Committed =
+            rmp_serde::from_slice(data).map_err(|_| "Invalid committed image")?;
+        let id = (local_admin.to_string(), "localhost".to_string());
+        if let Some(admin) = self.server.state.borrow().users.get(&id) {
+            image.accounts.insert(id, admin.clone());
+        }
+        let db = Self {
+            schemas: image.schemas,
+            tables: image.tables,
+            views: image.views,
+            triggers: image.triggers,
+            routines: image.routines,
+            procedures: image.procedures,
+            ..Self::new()
+        };
+        {
+            let mut s = db.server.state.borrow_mut();
+            s.users = image.accounts;
+            s.generation = image.generation;
+        }
+        self.apply_commit(&db)
+    }
 }

@@ -13,6 +13,8 @@ use std::{
     sync::mpsc,
     thread,
 };
+mod batch;
+mod cancel;
 mod cluster;
 mod codec;
 use cluster::{Cluster, Node};
@@ -20,6 +22,10 @@ use codec::*;
 type Result<T> = std::result::Result<T, String>;
 type Packets = Vec<Vec<u8>>;
 struct Client {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    multi: bool,
+    more: bool,
+    interrupted: bool,
     reply: mpsc::SyncSender<Packets>,
     node: usize,
     socket: Option<TcpStream>,
@@ -27,12 +33,15 @@ struct Client {
     switched: Option<(String, String)>,
     db: Database,
     types: HashMap<u32, Vec<u16>>,
+    long_data: LongData,
     ready: bool,
     found_rows: bool,
 }
 impl Client {
     fn status(&self) -> u16 {
-        u16::from(self.db.in_transaction()) | (u16::from(self.db.autocommit()) << 1)
+        (if self.more { 8 } else { 0 })
+            | u16::from(self.db.in_transaction())
+            | (u16::from(self.db.autocommit()) << 1)
     }
     fn request(&mut self, data: &[u8], cluster: &mut Cluster) -> Result<Packets> {
         let mut input = Reader(data);
@@ -49,6 +58,7 @@ impl Client {
             input.take(23)?;
             self.db.configure_client(flags & 2 != 0, charset);
             self.found_rows = flags & 2 != 0;
+            self.multi = flags & 65536 != 0;
             let name = input.string0()?;
             let size = input.number(1)? as usize;
             let password = input.take(size)?;
@@ -92,8 +102,9 @@ impl Client {
             },
             14 => json!({}),
             31 => {
-                self.db.reset();
+                self.db.reset_connection();
                 self.types.clear();
+                self.long_data = LongData::default();
                 json!({})
             }
             22 => {
@@ -102,7 +113,7 @@ impl Client {
                 self.types.insert(id, vec![]);
                 let mut p = vec![0];
                 p.extend(id.to_le_bytes());
-                let cols = self.db.prepared_columns(id);
+                let cols = self.db.prepared_fields(id);
                 p.extend((cols.len() as u16).to_le_bytes());
                 p.extend((n as u16).to_le_bytes());
                 p.extend([0; 3]);
@@ -115,59 +126,43 @@ impl Client {
                 }
                 if !cols.is_empty() {
                     for (col, ty) in cols {
-                        packets.push(column(&col, ty))
+                        packets.push(column_flags(&col, ty.code, false, &ty.metadata()))
                     }
                     packets.push(eof(self.status()));
                 }
                 return Ok(packets);
             }
+            24 => {
+                if let (Ok(id), Ok(index)) = (input.number(4), input.number(2)) {
+                    if let Ok(count) = self.db.parameter_count(id as u32) {
+                        self.long_data.append(id as u32, count as usize, index as usize, input.0);
+                    }
+                }
+                return Ok(vec![]);
+            }
             25 => {
                 let id = input.number(4)? as u32;
                 self.types.remove(&id);
+                self.long_data.clear(id);
                 let _ = self.db.release(id);
                 return Ok(vec![]);
             }
             26 => {
-                self.db.parameter_count(input.number(4)? as u32)?;
+                let id = input.number(4)? as u32;
+                self.db.parameter_count(id)?;
+                self.long_data.clear(id);
                 json!({})
             }
             23 => {
                 let id = input.number(4)? as u32;
                 input.take(5)?;
                 let n = self.db.parameter_count(id)? as usize;
-                let mut args = Vec::with_capacity(n);
-                if n > 0 {
-                    let nulls = input.take(n.div_ceil(8))?;
-                    let types = self
-                        .types
-                        .get_mut(&id)
-                        .ok_or("1243 HY000 Unknown statement")?;
-                    if input.number(1)? != 0 {
-                        *types = (0..n)
-                            .map(|_| input.number(2).map(|x| x as u16))
-                            .collect::<Result<_>>()?;
-                    }
-                    if types.len() != n {
-                        return Err("1210 HY000 Missing parameter types".into());
-                    }
-                    for (i, &ty) in types.iter().enumerate() {
-                        args.push(if nulls[i / 8] & (1 << (i % 8)) != 0 {
-                            Value::Null
-                        } else {
-                            input.param(ty)?
-                        });
-                    }
-                }
-                let mut result = self.db.execute_prepared(id, &args, false)?;
-                if result.get("columns").is_some() {
-                    result["column_types"] = json!(self
-                        .db
-                        .prepared_columns(id)
-                        .iter()
-                        .map(|(_, ty)| ty)
-                        .collect::<Vec<_>>());
-                }
-                result
+                let types = self
+                    .types
+                    .get_mut(&id)
+                    .ok_or("1243 HY000 Unknown statement")?;
+                let args = self.long_data.bind(id, &mut input, n, types)?;
+                self.db.execute_prepared(id, &args, false)?
             }
             _ => return Err("1047 08S01 Unknown command".into()),
         };
@@ -186,6 +181,7 @@ impl Client {
     }
 }
 enum Request {
+    Fetch(cluster::peer::Pull, mpsc::SyncSender<cluster::peer::Frame>),
     Connect(
         u32,
         usize,
@@ -223,6 +219,9 @@ fn worker(
             return Ok(());
         }
 
+        if !handshake {
+            cancel::signal(id, &body)
+        }
         if tx.send(Request::Packet(id, body)).is_err() {
             return Ok(());
         }
@@ -279,6 +278,7 @@ fn accept<T: Read + Write + Send + 'static>(
     }
     thread::spawn(move || {
         let _ = worker(stream, salt, id, release, &tx, rx);
+        cancel::remove(id);
         let _ = tx.send(Request::Close(id));
     });
 }
@@ -289,6 +289,7 @@ fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("usage: mylite-wire --tcp | NEW_DIRECTORY [profile]"))?;
     let (tx, rx) = mpsc::sync_channel(64);
     let mut cluster = Cluster(vec![]);
+    let mut fixture = None;
     if first == "--tcp" {
         let mut line = String::new();
         io::stdin().read_line(&mut line)?;
@@ -346,10 +347,27 @@ fn main() -> io::Result<()> {
             ports.push(port);
             let db = seed.fork();
             db.set_endpoint(port, i + 1);
+            if let Some(path) = config["settingsFile"].as_str() {
+                if replicas != 0 || db.load_settings(path.into()).is_err() {
+                    println!(
+                        "{}",
+                        json!({"error":"Cannot load standalone server settings"})
+                    );
+                    return Ok(());
+                }
+            }
             let release = db.release_name();
             cluster
                 .0
                 .push(Node::new(db, port, i, dual).map_err(io::Error::other)?);
+            let alias = config["aliases"][i].as_str().map(String::from);
+            cluster.0[i]
+                .db
+                .set_hostname(alias.as_deref().unwrap_or(&format!("mysql-{port}")));
+            cluster.0[i].alias = alias;
+            if config["autoConfigure"] == false {
+                cluster.0[i].detach()
+            }
             let tx = tx.clone();
             thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
@@ -360,7 +378,19 @@ fn main() -> io::Result<()> {
                 }
             });
         }
-        println!("{}", json!({"ports":ports}));
+        if replicas > 0 {
+            fixture = Some((seed, dual, config["autoConfigure"] != false))
+        }
+        let link = if replicas == 0 && config["peerKey"].as_str().is_some_and(|s| s.len() == 64) {
+            cluster.0[0].local_admin = user.into();
+            Some(cluster::peer::listen(
+                tx.clone(),
+                get("peerKey")?.to_owned(),
+            )?)
+        } else {
+            None
+        };
+        println!("{}", json!({"ports":ports,"link":link}));
         thread::spawn(move || {
             for line in io::stdin()
                 .lock()
@@ -405,7 +435,7 @@ fn main() -> io::Result<()> {
     let mut sessions: HashMap<u32, Client> = HashMap::new();
     let mut waiting = Vec::new();
     loop {
-        let req = if waiting.is_empty() {
+        let req = if waiting.is_empty() && cluster.0[0].remote.is_none() {
             match rx.recv() {
                 Ok(r) => r,
                 Err(_) => break,
@@ -423,15 +453,26 @@ fn main() -> io::Result<()> {
         };
         cluster.tick();
         match req {
+            Request::Fetch(p, reply) => {
+                let _ = reply.send(cluster.0[0].fetch(p));
+            }
             Request::Stop => break,
             Request::Control(control) => {
                 let id = control["id"].as_u64().unwrap_or(u64::MAX) as usize;
                 let action = control["action"].as_str().unwrap_or("");
-                let result = cluster.control(id, action, control["value"].as_u64().unwrap_or(0));
-                if result.is_ok() && matches!(action, "crash" | "restart" | "reseed") {
+                if action == "peers" {
+                    cluster.0[0].peers = serde_json::from_value(control["value"].clone())
+                        .map_err(io::Error::other)?;
+                }
+                let result = match (action, fixture.as_ref()) {
+                    ("reset", Some((seed, dual, auto))) => cluster.reset(seed, *dual, *auto),
+                    ("topology", Some((_, dual, _))) => cluster.topology(*dual),
+                    _ => cluster.control(id, action, control["value"].as_u64().unwrap_or(0)),
+                };
+                if result.is_ok() && matches!(action, "reset" | "crash" | "restart" | "reseed") {
                     // Dropping the session releases its row locks and uncommitted writes.
                     sessions.retain(|_, client| {
-                        if client.node != id {
+                        if action != "reset" && client.node != id {
                             return true;
                         }
                         if let Some(socket) = &client.socket {
@@ -455,6 +496,10 @@ fn main() -> io::Result<()> {
                 sessions.insert(
                     id,
                     Client {
+                        cancel: Default::default(),
+                        multi: false,
+                        more: false,
+                        interrupted: false,
                         reply,
                         node,
                         socket,
@@ -462,6 +507,7 @@ fn main() -> io::Result<()> {
                         switched: None,
                         db,
                         types: HashMap::new(),
+                        long_data: LongData::default(),
                         ready: false,
                         found_rows: false,
                     },
@@ -470,17 +516,31 @@ fn main() -> io::Result<()> {
             Request::Close(id) => {
                 sessions.remove(&id);
             }
-            Request::Packet(id, p) => {
+            Request::Packet(id, mut p) => {
+                let mut rest = std::collections::VecDeque::new();
+                if let Some(c) = sessions
+                    .get(&id)
+                    .filter(|c| c.ready && c.multi && p.first() == Some(&3) && p.contains(&b';'))
+                {
+                    rest = batch::split(&p);
+                    match rest.pop_front() {
+                        Some(Ok(first)) => p = first,
+                        Some(Err(e)) => {
+                            let _ = c.reply.send(vec![error(&e)]);
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+
                 waiting.push(Pending {
                     id,
+                    sleeping: false,
                     packet: p,
+                    rest,
+                    output: vec![],
                     started: None,
-                    deadline: std::time::Instant::now()
-                        + std::time::Duration::from_secs(
-                            sessions
-                                .get(&id)
-                                .map_or(50, |c| c.db.lock_wait_seconds() as u64),
-                        ),
+                    lock_start: std::time::Instant::now(),
                 });
             }
         }
@@ -492,17 +552,50 @@ fn main() -> io::Result<()> {
 struct Pending {
     id: u32,
     packet: Vec<u8>,
+    sleeping: bool,
+    rest: std::collections::VecDeque<Result<Vec<u8>>>,
+    output: Packets,
 
     started: Option<std::time::Instant>,
-    deadline: std::time::Instant,
+    lock_start: std::time::Instant,
 }
 fn dispatch(
-    mut requests: Vec<Pending>,
+    requests: Vec<Pending>,
     sessions: &mut HashMap<u32, Client>,
     cluster: &mut Cluster,
 ) -> Vec<Pending> {
     let mut waiting = vec![];
-    for mut request in requests.drain(..) {
+    let mut queue = std::collections::VecDeque::from(requests);
+    while let Some(mut request) = queue.pop_front() {
+        let kill = sessions
+            .get(&request.id)
+            .filter(|c| c.ready)
+            .and_then(|me| {
+                batch::kill(&request.packet)
+                    .map(|k| (me.node, me.db.is_admin(), me.db.identity_for_wire(), k))
+            })
+            .map(|(node, admin, owner, k)| {
+                let (query, id) = k?;
+                let target = sessions
+                    .get_mut(&id)
+                    .filter(|c| c.ready && c.node == node)
+                    .ok_or("1094 HY000 Unknown thread id")?;
+                if !admin && target.db.identity_for_wire() != owner {
+                    return Err("1095 HY000 Not owner of thread".into());
+                }
+                if query {
+                    target.interrupted = waiting
+                        .iter()
+                        .chain(queue.iter())
+                        .any(|p: &Pending| p.id == id);
+                } else {
+                    if let Some(s) = &target.socket {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                    sessions.remove(&id);
+                }
+                Ok(())
+            });
         let Some(client) = sessions.get_mut(&request.id) else {
             continue;
         };
@@ -512,11 +605,42 @@ fn dispatch(
         client
             .db
             .set_wait_elapsed(request.started.map(|t| t.elapsed()));
-        let mut result = client.request(&request.packet, cluster);
+        client.more = !request.rest.is_empty();
+        let limit = client.db.execution_limit_ms();
+        let timed_out = limit > 0
+            && request
+                .started
+                .is_some_and(|t| t.elapsed().as_millis() >= limit as u128);
+        let was_ready = client.ready;
+        let interrupted = std::mem::take(&mut client.interrupted);
+        let wake = request.sleeping && (timed_out || interrupted);
+        client.db.interrupt_sleep(wake);
+        client.cancel.store(false, Ordering::Release);
+        // Once SLEEP has yielded, KILL is delivered by the owner through
+        // interrupt_sleep above. A worker can signal between timer polls and
+        // the KILL packet arriving. Do not turn that wakeup into error 1317.
+        let _scope = (!request.sleeping).then(|| mylite::interrupt::begin(client.cancel.clone()));
+        let mut result = if timed_out && !wake {
+            Err("3024 HY000 Maximum statement execution time exceeded".into())
+        } else if interrupted && !wake {
+            Err("1317 70100 Query execution was interrupted".into())
+        } else if let Some(result) = kill {
+            result.map(|_| vec![ok(0, 0, client.status())])
+        } else {
+            client.request(&request.packet, cluster)
+        };
+        client.db.interrupt_sleep(false);
+        if client.ready && !was_ready {
+            cancel::register(request.id, client)
+        }
+        request.sleeping = result
+            .as_ref()
+            .is_err_and(|e| e == "Internal timer pending");
         client.db.set_wait_elapsed(None);
         if result
             .as_ref()
-            .is_err_and(|e| e == mylite::GTID_WAIT_PENDING)
+            .is_err_and(|e| e == mylite::GTID_WAIT_PENDING || e == mylite::LOCK_WAIT_PENDING)
+            || request.sleeping
         {
             request.started.get_or_insert_with(std::time::Instant::now);
             waiting.push(request);
@@ -528,8 +652,9 @@ fn dispatch(
             cluster.commit(node)
         }
         if result.as_ref().is_err_and(|e| e.starts_with("1205 "))
-            && std::time::Instant::now() < request.deadline
+            && request.lock_start.elapsed().as_secs() < client.db.lock_wait_seconds() as u64
         {
+            let detect = client.db.deadlock_detection();
             let start = client.db.session_identifier();
             let mut blocker = client.db.blocking_session();
             let mut cycle = false;
@@ -544,7 +669,7 @@ fn dispatch(
                     .find(|c| c.db.session_identifier() == id)
                     .and_then(|c| c.db.blocking_session());
             }
-            if cycle {
+            if cycle && detect {
                 let victim = sessions.get_mut(&request.id).unwrap();
                 let _ = victim.db.execute("ROLLBACK", &[]);
                 result = Err("1213 40001 Deadlock found when trying to get lock".into())
@@ -554,13 +679,33 @@ fn dispatch(
             }
         }
         if let Some(client) = sessions.get_mut(&request.id) {
+            if was_ready {
+                if let [23, a, b, c, d, ..] = request.packet.as_slice() {
+                    client.long_data.clear(u32::from_le_bytes([*a, *b, *c, *d]));
+                }
+            }
             if client.db.blocking_session().is_some() {
                 client.db.end_wait()
             }
         }
-        let _ = sessions[&request.id]
-            .reply
-            .send(result.unwrap_or_else(|e| vec![error(&e)]));
+        match result {
+            Ok(packets) => {
+                request.output.extend(packets);
+                match request.rest.pop_front() {
+                    Some(Ok(next)) => {
+                        request.packet = next;
+                        request.started = None;
+                        request.lock_start = std::time::Instant::now();
+                        queue.push_front(request);
+                        continue;
+                    }
+                    Some(Err(e)) => request.output.push(error(&e)),
+                    None => {}
+                }
+            }
+            Err(e) => request.output.push(error(&e)),
+        }
+        let _ = sessions[&request.id].reply.send(request.output);
     }
     waiting
 }

@@ -46,11 +46,24 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
         return Ok(Num((a[0] == Null) as i64));
     }
     if name == "FIELD" {
-        return Ok(Num(if a[0] == Null {
-            0
-        } else {
-            a[1..].iter().position(|v| *v == a[0]).map_or(0, |i| i + 1) as i64
-        }));
+        if a[0] == Null {
+            return Ok(Num(0));
+        }
+        let mut values = a.to_vec();
+        // FIELD uses numeric comparison when numeric and string arguments mix.
+        if values.iter().any(|v| !matches!(v, Text(_) | Collated(_) | Null)) {
+            for v in &mut values {
+                if matches!(v, Text(_) | Collated(_)) {
+                    *v = numbers::numeric_prefix(v)?;
+                }
+            }
+        }
+        let kind = coercion::Common::infer(values.iter());
+        for v in &mut values {
+            kind.convert(v)?;
+        }
+        let index = values[1..].iter().position(|v| *v == values[0]);
+        return Ok(Num(index.map_or(0, |i| i + 1) as i64));
     }
     if name == "CONCAT_WS" && a[0] != Null {
         return Ok(Text(
@@ -219,9 +232,26 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
             .split(',')
             .position(|x| x == s)
             .map_or(0, |i| i + 1) as i64),
-        "STRCMP" => Num(s.to_lowercase().cmp(&string(&a[1]).to_lowercase()) as i64),
-        "GREATEST" => a.iter().max().unwrap().clone(),
-        "LEAST" => a.iter().min().unwrap().clone(),
+        "STRCMP" => {
+            let text = |v: &Cell| match v {
+                Collated(_) => v.clone(),
+                _ => Text(string(v)),
+            };
+            let (left, right) = collation::pair(text(&a[0]), text(&a[1]));
+            Num(left.cmp(&right) as i64)
+        }
+        "GREATEST" | "LEAST" => {
+            let kind = coercion::Common::infer(a.iter());
+            let mut best = a[0].clone();
+            kind.convert(&mut best)?;
+            for mut v in a[1..].iter().cloned() {
+                kind.convert(&mut v)?;
+                if (name == "GREATEST" && v > best) || (name == "LEAST" && v < best) {
+                    best = v;
+                }
+            }
+            best
+        }
         "MOD" => {
             let y = n()?;
             if y == 0 {

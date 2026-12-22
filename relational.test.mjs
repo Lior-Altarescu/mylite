@@ -77,12 +77,16 @@ root.query(seed);
 root.query('CREATE INDEX by_team ON people (team_id)');
 const child = root.fork();
 const before = root.query('SELECT * FROM people');
+const batch = root.fork();
+assert.equal(batch.query('DELETE FROM people LIMIT 2').affectedRows, 2);
+assert.equal(batch.query('SELECT * FROM people').rows.length, before.rows.length - 2);
+batch.close();
 for (const bad of [
   "UPDATE people SET email = 'duplicate' WHERE team_id = 1",
   "UPDATE people SET points = NULL",
   "INSERT INTO people (email) VALUES ('new'),('a')",
   "UPDATE people SET id = 1 WHERE id = 2",
-  'DELETE FROM people LIMIT 2',
+  'DELETE FROM people LIMIT 2 OFFSET 1',
   'CREATE INDEX invalid_text ON people (note)',
   'CREATE UNIQUE INDEX failed ON people (team_id)',
   'SELECT points, COUNT(*) FROM people',

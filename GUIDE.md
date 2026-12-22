@@ -98,7 +98,13 @@ rm test-socket/mysql.sock
 rmdir test-socket
 ```
 
-Use only with trusted local tests. The Unix directory permissions control access. The server accepts passwordless connections and does not verify usernames. TCP uses the separate authenticated mode below. Neither transport provides TLS. Keep the socket private. Each connection has its own prepared statements and transaction. The server handles individual requests up to 8 MiB. Multi-packet messages, streaming parameters, complete type metadata, multiple result sets and general ORM compatibility are unverified or unsupported.
+Use only with trusted local tests. The Unix directory permissions control access. The server accepts passwordless connections and does not verify usernames. TCP uses the separate authenticated mode below. Neither transport provides TLS. Keep the socket private. Each connection has its own prepared statements and transaction. The server handles individual requests up to 8 MiB. Prepared statements accept UTF-8 text through COM_STMT_SEND_LONG_DATA. A connection can buffer up to 8 MiB across its statements. The server joins chunks before UTF-8 decoding and clears them after execution, statement reset, close or connection reset. Arbitrary binary streams, multi-packet messages, complete type metadata and general ORM compatibility remain open.
+
+For direct columns, text and prepared results use declared wire types for signed and unsigned integers from TINYINT through BIGINT, plus FLOAT, DOUBLE, DECIMAL, DATE, DATETIME and TIMESTAMP. The server follows direct columns through joins, views, derived tables and nonrecursive CTEs. Aliases and wildcards preserve those type codes even for empty and all-NULL results. The field descriptions include the unsigned flag and the display length and scale of DECIMAL columns. For example, a signed DECIMAL(20,6) has a display length of 22 including the sign and decimal point, and a scale of 6.
+
+For exact BIGINT values in mysql2, set both `supportBigNumbers` and `bigNumberStrings` to true. Pass large inputs as decimal strings so JavaScript preserves every digit. A client that decodes large integers as JavaScript numbers can lose precision outside the safe integer range. Use `dateStrings` to keep dates as strings. Computed expressions can still use type inference from returned values.
+
+Plain FLOAT and FLOAT(p) up to 24 bits round to single precision when assigned. For example, storing 16777217 produces 16777216. FLOAT(25) through FLOAT(53) use the DOUBLE path. The text protocol sends a decimal representation. Binary FLOAT fields use four bytes, so the client can expose extra fractional digits for values such as 0.1. The engine uses decimal storage internally and does not cover the full IEEE exponent range.
 
 ## TCP test servers
 
@@ -127,6 +133,100 @@ Supply either `initFile` (a path or file URL) or `initSql` (SQL text) to the ser
 
 The [fixture example](README.md#load-a-fixture-and-connect-an-application) uses `MyLiteDBContainer`. Its builder also accepts `withUsername`, `withPassword` and `withInitSql`. The configured startup account is an administrator. Create additional SQL users for permission tests. `await server.createPool(options)` returns a mysql2 promise pool. Check out a single connection for an entire transaction and release it in a finally block. A node crash closes its managed pools. Create a fresh pool after restart.
 
+### Reusing mysql2 connections
+
+With mysql2 3.27.0, use `await server.createPool({ connectionLimit: 4, resetOnRelease: true })` to reset each session before another borrower uses it. On a dedicated connection, use `await connection.reset()`. The wire reset keeps the authenticated user, connection ID and current database. It rolls back unfinished writes, releases row and metadata locks, clears user variables and prepared handles, and reloads default roles and session settings. Prepare new handles after a reset. The embedded `Database::reset()` still restores the default database.
+
+Use `rowsAsArray: true` for queries that return the same label more than once. This preserves column order and every value. Give columns distinct aliases when reading results as objects.
+
+### Named clusters
+
+The local rc.9 build assigns a unique name to each node. Read it with `getContainerName()` or `SELECT @@hostname`. Replication SQL uses that name and port 3306. `SHOW REPLICAS` and `SHOW REPLICA STATUS` report the same names. The names are local to one cluster. They do not register DNS records. Use `cluster.resolveSource(host, port)` to obtain the node and its TCP connection options.
+
+For a testkit that creates the topology with SQL, start the nodes together and disable automatic replication. Set read-only restrictions for replicas as needed.
+
+```js
+import { withCluster } from "mylitedb/testing";
+
+await withCluster(async (cluster) => {
+  const [primary, replica] = cluster.nodes;
+  await replica.query(
+    "CHANGE REPLICATION SOURCE TO SOURCE_HOST=?, SOURCE_PORT=3306, SOURCE_AUTO_POSITION=1",
+    [primary.getContainerName()],
+  );
+  await replica.startReplication();
+  await cluster.waitForReplication();
+}, { autoConfigure: false, aliases: ["orders-primary", "orders-replica"] });
+```
+
+The aliases array follows node order and requires one unique hostname per node. `pause()` and `resume()` suspend and restore replication links. They keep client SQL available.
+
+### Reuse a cluster across tests
+
+The local rc.9 testkit starts three nodes by default. Each slot keeps its original name and port after a reset. Use `MyLiteDBClusterTestkit.start(options)` and `await kit.stop()` in suite hooks, or scope the lifetime to a callback.
+
+```js
+import { withClusterTestkit } from 'mylitedb/testing';
+import assert from 'node:assert/strict';
+
+await withClusterTestkit(async kit => {
+  const { masterTestkit: primary, replicaTestkit: replica } = kit;
+  const pool = await primary.createPool({ multipleStatements: true });
+  await replica.pause();
+  await pool.query('SET SESSION max_execution_time=20000; INSERT INTO t VALUES (7)');
+  assert.deepEqual(await replica.query('SELECT * FROM t'), []);
+
+  await kit.resetReplications();
+  assert.deepEqual(await replica.query('SELECT * FROM t'), [{ id: 7 }]);
+  await kit.reset();
+  assert.deepEqual(await replica.query('SELECT * FROM t'), []);
+}, { initSql: 'CREATE TABLE t(id INT PRIMARY KEY)' });
+```
+
+`resetReplications()` restores the initial replication links. It refuses offline nodes and conflicting histories. `reset()` discards test writes and connections, restores the startup fixture and closes managed pools. Create fresh pools afterward. `masterTestkit`, `coMasterTestkit` and `replicaTestkit` identify fixed slots, even after promotion. The legacy getter `slaveTestkit` refers to `replicaTestkit`. Set `coPrimary: false` for two nodes.
+
+### Connect independent Rust servers
+
+Two standalone servers launched by the same Node module can discover each other. The following example waits until the replica has applied the source transaction before reading it.
+
+```js
+import { withServer } from 'mylitedb/testing';
+
+await withServer(async source => {
+  await withServer(async replica => {
+    await replica.query(
+      'CHANGE REPLICATION SOURCE TO SOURCE_HOST=?, SOURCE_PORT=3306, SOURCE_AUTO_POSITION=1',
+      [source.getContainerName()],
+    );
+    await replica.startReplication();
+    await source.query('CREATE TABLE inventory(id INT PRIMARY KEY)');
+    await source.query('INSERT INTO inventory VALUES (7)');
+    const [{ g }] = await source.query('SELECT @@global.gtid_executed AS g');
+    const [{ timedOut }] = await replica.query(
+      'SELECT WAIT_FOR_EXECUTED_GTID_SET(?, 5) AS timedOut', [g],
+    );
+    if (timedOut !== 0) throw Error('Replica did not catch up');
+    console.log(await replica.query('SELECT * FROM inventory'));
+  }, { name: 'mysql-replica' });
+}, { name: 'mysql-master' });
+```
+
+Aliases are local to the launcher. SQL clients connect using `connectionOptions`. For a numeric source, supply `127.0.0.1` and the actual `source.port`. The Rust processes authenticate each other using a launcher-provided key and exchange committed snapshots on loopback. Use trusted local fixtures only. The channel has no TLS. It can combine multiple commits into one image, has a 64 MiB image limit and stops on divergent writes. For co-primary tests use the cluster testkit. External MySQL binlog streaming and discovery across unrelated Node applications remain unsupported.
+
+### Recovering a stopped replica
+
+Run `STOP REPLICA` before `RESET REPLICA`. The latter clears queued snapshots and receiver progress while preserving the configured source, committed rows and executed GTIDs. Run `START REPLICA` to retrieve outstanding changes. To remove the source configuration as well, use `RESET REPLICA ALL` while stopped. Neither command resolves divergent committed histories.
+
+Resetting a nonempty binary log changes its history even if the new log later reaches the old position. The Rust cluster rejects promotion across that boundary. To replace a stale cluster replica, take it offline with `await replica.crash()`, call `await cluster.reseed(index)`, then restart it and wait for replication. Reseeding replaces that replica’s data. For independent processes, start a fresh replica and configure it to follow the source. A snapshot is sent once the new source log contains a commit.
+
+### Administrative batches in the local rc.9 build
+
+Use `await server.connect({ multipleStatements: true })` for trusted setup scripts, then call `connection.query(sql)`. The result array contains an entry per statement. An error stops the remaining statements. Earlier statements run in order even if a later statement contains an unterminated quote. Their changes follow the usual transaction and autocommit rules. Close the connection with `end()`. Avoid concatenating untrusted SQL.
+
+The server supports SET PERSIST, SET PERSIST_ONLY and RESET PERSIST for supported global settings. The in-memory configuration survives node restart within the same process. For persistence across fresh standalone processes, pass the same `settingsFile` path each time. Use a dedicated file per server in an existing directory. Only persisted settings survive process exit. Tables and user accounts remain in memory. Inspect performance_schema.persisted_variables. Use RESET BINARY LOGS AND GTIDS on a disconnected source before configuring replication. All four reference versions rejected RESET MASTER.
+
+KILL CONNECTION closes a client session. KILL QUERY interrupts lock and GTID waits, standalone SLEEP calls and running queries at cooperative execution checkpoints. SET SESSION max_execution_time sets a millisecond budget for supported SELECT paths. Cancellation can take longer inside operations without a checkpoint. A transaction retains metadata locks on accessed tables until commit or rollback. Inspect blocked DDL through performance_schema.metadata_locks and set lock_wait_timeout to bound the wait. LOCK TABLES supports simple READ and WRITE lists. UNLOCK TABLES releases them. ANALYZE TABLE reports table availability using maintained local indexes.
+
 ### Replication and recovery
 
 | Operation | Behavior |
@@ -145,7 +245,7 @@ Replica indices refer to the current `cluster.replicas` array. Use a saved node 
 
 The engine supports individual CREATE, ALTER and DROP USER statements, account locking, GRANT, REVOKE, SHOW GRANTS and FLUSH PRIVILEGES. Use quoted accounts such as `'reader'@'%'`. TCP verifies the caching_sha2_password fast authentication response and checks supported privileges during execution. Embedded sessions are trusted administrators. User and grant changes apply immediately. Use CREATE ROLE, GRANT, SET DEFAULT ROLE and SET ROLE to assign and activate nested roles. The session keeps inherited database grants until it refreshes active roles or reconnects. Inspect CURRENT_ROLE(), information_schema.enabled_roles, mysql.role_edges and mysql.default_roles. A scoped WITH GRANT OPTION can delegate privileges the grantor holds in that scope. REPLICATION CLIENT allows status inspection.
 
-`SET GLOBAL` accepts read_only, super_read_only, sync_binlog, innodb_flush_log_at_trx_commit, max_connections and innodb_lock_wait_timeout. The two durability settings are configuration values only. No data is flushed to disk. Read selected counters and active sessions with SHOW GLOBAL STATUS, mysql.user, information_schema.PROCESSLIST, information_schema.INNODB_TRX and performance_schema.threads. Compare SHOW SESSION STATUS with SHOW GLOBAL STATUS for per-connection and aggregate command counts. Selected variables and status rows are available through performance_schema.session_variables, session_status, global_variables and global_status.
+`SET GLOBAL` supports [these settings](src/admin/settings.rs), including max_connections, max_user_connections and innodb_lock_wait_timeout. Some settings only store configuration, including durability, logging and network parameters. No data is flushed to disk. Read selected counters and active sessions with SHOW GLOBAL STATUS, mysql.user, information_schema.PROCESSLIST, information_schema.INNODB_TRX and performance_schema.threads. Compare SHOW SESSION STATUS with SHOW GLOBAL STATUS for per-connection and aggregate command counts. Selected variables and status rows are available through performance_schema.session_variables, session_status, global_variables and global_status.
 
 Inspect schema and table grants through information_schema.SCHEMA_PRIVILEGES and TABLE_PRIVILEGES. performance_schema.data_lock_waits reports waiting and blocking thread IDs.
 
@@ -169,18 +269,311 @@ See [the compatibility report](COMPATIBILITY.md) for measurements, commands and 
 | Additional types | DECIMAL up to 65 digits and scale 30, signed and unsigned integer widths through BIGINT, ENUM, and selected binary, BIT, SET, FLOAT and DOUBLE support |
 | Tables | Arbitrary column counts, optional primary keys, INT, INTEGER, BIGINT, TINYINT, BOOL, BOOLEAN, VARCHAR(n), TEXT |
 | Constraints | NULL, NOT NULL, constant and selected expression defaults, AUTO_INCREMENT, primary and unique keys including composite keys |
-| Writes | INSERT VALUES and INSERT SELECT, INSERT IGNORE, REPLACE, ON DUPLICATE KEY UPDATE, single-table UPDATE and DELETE, multiple assignments evaluated left to right |
-| Expressions | Positional parameters, integer addition, subtraction and multiplication, comparisons, AND, OR, IS NULL, IS NOT NULL, IN and selected CASE, ROUND, ABS, COALESCE, NULLIF, DIV, XOR and null-safe equality expressions |
+| Writes | INSERT VALUES, INSERT SELECT, INSERT SET, INSERT IGNORE, REPLACE, ON DUPLICATE KEY UPDATE, single-table UPDATE and DELETE with ORDER BY and LIMIT, joined writes to one or more base tables, multiple assignments evaluated left to right |
+| Expressions | Positional parameters, integer addition, subtraction and multiplication, comparisons, AND, OR, IS NULL, IS TRUE, IS FALSE, IS UNKNOWN and negated forms, IN, tuple comparisons and multi-column IN, simple and searched CASE, ROUND, ABS, COALESCE, NULLIF, DIV, XOR and null-safe equality expressions |
 | Indexes | Inline indexes, CREATE INDEX and CREATE UNIQUE INDEX on existing data. Primary, unique and secondary indexes are maintained on writes |
-| Stored objects | Simple writable views, integer procedure parameters, declarations, SELECT INTO, IF and WHILE, integer functions in projections, BEFORE assignments and AFTER row triggers |
+| Stored objects | Simple writable views, integer procedure parameters, declarations, SELECT INTO, IF, labeled WHILE, LOOP and REPEAT, cursors, named conditions and single-action handlers, integer functions in projections, BEFORE assignments and AFTER row triggers |
 | Temporal | DATE, DATETIME, TIME, TIMESTAMP, fractional seconds, TIMESTAMPADD, TIMESTAMPDIFF, TIME_TO_SEC, SEC_TO_TIME, MONTHNAME, DAYNAME, UTC defaults, DATE_ADD, DATE_SUB, DATEDIFF and selected calendar functions |
-| JSON | JSON columns and constructors, extraction with paths or arrows, validation, containment, selected mutations and inspection functions |
-| Query composition | Nonrecursive and simple recursive CTEs, derived tables, UNION and UNION ALL, scalar, EXISTS and IN subqueries with selected qualified correlations, HAVING, ROW_NUMBER, RANK and DENSE_RANK |
+| JSON | JSON columns and constructors, extraction with paths or arrows, validation, containment, JSON_CONTAINS_PATH, JSON_OVERLAPS, selected mutations and inspection functions |
+| Query composition | Nonrecursive and simple recursive CTEs, derived tables, UNION, INTERSECT and EXCEPT with DISTINCT or ALL, scalar, EXISTS and IN subqueries with qualified and unqualified correlations and bound parameters, HAVING, named windows, bounded ROWS and numeric or temporal RANGE frames, ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, FIRST_VALUE, LAST_VALUE, NTH_VALUE, LAG and LEAD |
 | Scalar expressions | Selected CAST conversions, IF, IFNULL, CONCAT, SUBSTRING, LENGTH, CHAR_LENGTH, MOD, CEIL, FLOOR and other numeric and string functions |
-| Reads | DISTINCT, LIMIT, OFFSET, named columns, wildcards, aliases, WHERE, chained INNER and LEFT JOIN with an equality between columns, GROUP BY columns and ORDER BY projected fields or aliases |
-| Aggregates | DISTINCT on single input fields, COUNT(*), COUNT(column), MIN, MAX, SUM and AVG. NULL inputs are skipped. Integer and fixed-point SUM and AVG return decimal strings. AVG uses four extra fractional digits within the supported precision |
+| Reads | DISTINCT, LIMIT, OFFSET, named columns, wildcards, aliases, WHERE, chained INNER, CROSS, LEFT and RIGHT JOIN, compound ON conditions, USING, NATURAL JOIN and lateral derived tables, GROUP BY columns, selected expressions, aliases or positions and ORDER BY fields, aliases, expressions or positions |
+| Aggregates | COUNT(*), COUNT(expression), COUNT(DISTINCT expr, ...), GROUP_CONCAT, JSON_ARRAYAGG, JSON_OBJECTAGG, MIN, MAX, SUM, AVG, STD, STDDEV, STDDEV_POP, STDDEV_SAMP, VARIANCE, VAR_POP, VAR_SAMP, expressions around aggregates, WITH ROLLUP and GROUPING. Integer and fixed-point SUM and AVG return decimal strings. AVG uses four extra fractional digits within the supported precision |
 
-Indexes use persistent ordered maps from keys to sets of internal row IDs. Simple single-column equality filters and right-side equijoins can probe indexes. For joins without an index the engine builds a temporary lookup. Composite indexes enforce uniqueness where requested. Compound predicates and range queries currently scan. Each write updates a draft root that is published only after the entire statement succeeds. Forking shares the existing persistent trees and each branch maintains independent counters.
+Indexes use persistent ordered maps from keys to sets of internal row IDs. Simple single-column equality filters and right-side equijoins can probe indexes. For simple equijoins without an index the engine builds a temporary lookup when the key representations match. Mixed representations use scalar comparisons and can require a full scan for each left row. Other join conditions can require scanning the right side for each left row. Composite indexes enforce uniqueness where requested. Compound predicates and range queries currently scan. Each write updates a draft root that is published only after the entire statement succeeds. Forking shares the existing persistent trees and each branch maintains independent counters.
+
+## Shared join columns
+
+With `SELECT * FROM a LEFT JOIN b USING(id)`, the shared id appears once, followed by the other columns of a and b. To inspect both keys, select `a.id` and `b.id` explicitly. If a left row has no match, `b.id` is NULL. RIGHT JOIN preserves the right key instead. Two NULL keys do not match on ordinary equality.
+
+NATURAL JOIN uses the names that the sources have in common. Adding columns can change the matches, so use an explicit USING list when the join keys should remain stable. For a lateral source, use CROSS JOIN or INNER or LEFT JOIN with ON.
+
+## Selecting the latest row per group
+
+Use a lateral derived table when a FROM item needs columns from the tables to its left. The inner ORDER BY and LIMIT apply separately to each team.
+
+```sql
+CREATE TABLE teams(id INT PRIMARY KEY);
+CREATE TABLE events(seq INT PRIMARY KEY, team_id INT, INDEX by_team(team_id));
+INSERT INTO teams VALUES (1),(2),(3);
+INSERT INTO events VALUES (1,1),(2,1),(3,1),(4,2);
+SELECT t.id, r.seq
+FROM teams t LEFT JOIN LATERAL (
+    SELECT seq FROM events e
+    WHERE e.team_id=t.id
+    ORDER BY seq DESC LIMIT 1
+) AS r ON TRUE
+ORDER BY t.id;
+```
+
+The result is (1, 3), (2, 4) and (3, NULL). INNER JOIN LATERAL drops the third team. A LEFT JOIN also keeps the team when its inner rows all fail the ON condition. A WHERE condition applies to the joined rows afterward.
+
+When the left input is empty, the server still returns column labels for lateral wildcards. It can follow views, nested derived tables and common table expressions (CTEs) without evaluating their SELECT expressions. It checks column references in projections, WHERE and ordinary JOIN conditions against local and outer names. A recursive CTE takes its labels from its initial SELECT or its explicit column list. Names within one WITH list must be unique. An inner WITH can reuse an outer name. An explicit column list can distinguish duplicate source labels, as in `WITH c(x,y) AS (SELECT 1 AS n, 2 AS n) SELECT * FROM c`.
+
+A prepared query binds parameters in their written order across SELECT, FROM, the lateral query, ON and WHERE. The same inner bindings apply to each team. Use explicit aliases for calculated columns, especially when the left side can be empty. Empty-input wildcard expansion currently covers simple table sources. The engine can materialize large intermediate results for cross joins and compound predicates.
+
+## Correlated queries and writes
+
+An unqualified column resolves in the nearest query containing that name. Adding a column to an inner table can change which column a prepared query reads. Qualify columns explicitly when the reference must continue to point to the outer table.
+
+```sql
+CREATE TABLE orders(id INT PRIMARY KEY, total INT);
+CREATE TABLE line_items(order_id INT, amount INT);
+INSERT INTO orders VALUES (1,0),(2,0);
+INSERT INTO line_items VALUES (1,3),(1,5);
+UPDATE orders AS o
+SET total = (SELECT SUM(amount) FROM line_items WHERE order_id=o.id)
+WHERE EXISTS (SELECT 1 FROM line_items WHERE order_id=o.id);
+SELECT id, total FROM orders ORDER BY id;
+```
+
+Order 1 has a total of 8. Order 2 keeps its original value of 0. A scalar subquery returning several rows raises error 1242 and rolls back the whole statement. An UPDATE or DELETE reading another table requires SELECT on that table. Direct references to the write target in a subquery raise error 1093. The engine also rejects target reads through derived tables in these statements, including some materialized forms MySQL accepts.
+
+## Assignment syntax and defaults
+
+```sql
+CREATE TABLE preferences(id INT PRIMARY KEY, score INT DEFAULT 7, label VARCHAR(30));
+INSERT INTO preferences SET id=3, score=id+1, label='first';
+INSERT INTO preferences SET id=3, score=9
+ON DUPLICATE KEY UPDATE score=DEFAULT, label='repeated';
+SELECT score, label FROM preferences;
+```
+
+The first insert uses the earlier assignment to id and stores a score of 4. The duplicate sets the score to its declared default of 7 and the label to 'repeated'. UPDATE also accepts DEFAULT. REPLACE INTO ... SET creates a replacement row, so columns omitted from the new row take their defaults. Earlier field references in an insert use input values before column conversion, automatic id generation and generated column evaluation.
+
+## Joined updates and deletes
+
+```sql
+CREATE TABLE stock(id INT PRIMARY KEY, qty INT);
+CREATE TABLE changes(id INT, delta INT);
+INSERT INTO stock VALUES (1,10),(2,20),(3,30);
+INSERT INTO changes VALUES (1,2),(1,3),(3,-1);
+UPDATE stock s JOIN (SELECT id, SUM(delta) AS total FROM changes GROUP BY id) c
+ON c.id=s.id SET s.qty=s.qty+c.total;
+DELETE s FROM stock s LEFT JOIN changes c ON c.id=s.id WHERE c.id IS NULL;
+SELECT id, qty FROM stock ORDER BY id;
+```
+
+The update adds 5 to item 1 and subtracts 1 from item 3. The delete removes item 2 because it has no matching change. Each target row changes at most once. Aggregate repeated changes before joining when all values should contribute. The engine reads joined rows from the statement's starting snapshot.
+
+To change multiple tables, qualify each assignment with the target alias. To delete from multiple tables, list the target aliases before FROM. These statements use the tables created above.
+
+```sql
+START TRANSACTION;
+UPDATE stock s JOIN changes c ON c.id=s.id
+SET s.qty=0, c.delta=0 WHERE s.id=1;
+DELETE s,c FROM stock s JOIN changes c ON c.id=s.id WHERE s.id=3;
+ROLLBACK;
+```
+
+The update matches one stock row and two change rows. The delete removes one row from each table. Rollback restores both tables. A failed write on any target rolls back the entire statement. Read-only sources require SELECT. Each target needs its own write permission. The engine reads values from other targets as they were at the start of the statement. Avoid depending on assignment order across tables.
+
+A joined delete can also use `DELETE FROM c USING stock s JOIN changes c ON c.id=s.id` to remove matching rows from changes only. Use distinct base tables as write targets, and omit ORDER BY and LIMIT in joined writes. For self-joins, write through one alias only.
+
+## Ordered write batches
+
+Use a unique final sort key to make batch selection deterministic. The engine evaluates the sort keys before changing any rows. A row that already has the requested value still counts toward the limit.
+
+```sql
+CREATE TABLE tasks(id INT PRIMARY KEY, priority INT, done INT);
+INSERT INTO tasks VALUES (1,5,0),(2,5,0),(3,8,0);
+UPDATE tasks SET done=1 WHERE done=0 ORDER BY priority DESC, id LIMIT 2;
+DELETE FROM tasks WHERE done=1 ORDER BY id LIMIT 1;
+SELECT id, done FROM tasks ORDER BY id;
+```
+
+The update selects tasks 3 and 1. The delete removes task 1, leaving (2, 0) and (3, 1). Bind a nonnegative integer for a prepared LIMIT. Zero selects no rows. Write limits take a count only. The current implementation materializes matching row ids and sort keys, so a small limit can still scan a large table.
+
+## Quantified subqueries
+
+`x > ANY (SELECT score FROM scores)` is true if x exceeds at least one score. SOME is a synonym for ANY. ALL requires every comparison to be true. All six scalar operators work with these quantifiers.
+
+For an empty subquery, ANY returns 0 and ALL returns 1, even when x is NULL. For a nonempty subquery, one true comparison settles ANY, and one false comparison settles ALL. If no comparison decides the result and one or more comparisons are unknown, the result is NULL.
+
+```sql
+CREATE TABLE scores(score INT);
+INSERT INTO scores VALUES (2),(NULL),(4);
+SELECT 3 > ANY (SELECT score FROM scores) AS some_lower,
+       3 > ALL (SELECT score FROM scores) AS all_lower,
+       5 > ALL (SELECT score FROM scores) AS unknown_result;
+```
+
+The result is 1, 0 and NULL. An aggregate such as MAX without GROUP BY returns one NULL row over empty input, which affects these comparisons. Use IN for multi-column membership. The engine rejects a direct LIMIT inside an IN, ANY, SOME or ALL subquery.
+
+## Row comparisons and pagination
+
+A row comparison can resume a sorted query after the last pair of values seen. Use a unique, non-NULL final key and the same ordering for both the comparison and the result.
+
+```sql
+CREATE TABLE events(id INT PRIMARY KEY, category INT NOT NULL);
+INSERT INTO events VALUES (1,10),(2,10),(3,20),(4,30);
+SELECT id FROM events WHERE (category,id) > (10,1)
+ORDER BY category,id LIMIT 2;
+```
+
+The result contains ids 2 and 3. For a prepared query, replace the pair on the right with `(?,?)`. Use `(category,id) IN (SELECT category,id FROM chosen)` to match a set of pairs.
+
+Equality tests all components until a mismatch settles the result. For example, `(NULL,1)=(NULL,2)` returns 0 and `(NULL,1)=(NULL,1)` returns NULL. Use `<=>` for NULL-safe equality. Ordering stops at the first unequal or unknown component, so `(1,NULL)<(2,NULL)` returns 1.
+
+Rows may contain other rows. For instance, `(1,(2,NULL)) <=> ROW(1,ROW(2,NULL))` returns 1. Corresponding components must have matching shapes. Comparing `((1,2),3)` to `(1,(2,3))` produces error 1241 even though each contains three scalar values.
+
+In the local engine, a subquery inside a row can supply a nested pair. For example, `ROW(1,(SELECT 2,3)) = (1,(2,3))` returns 1. A single-column subquery supplies a scalar. An empty two-column subquery supplies a pair of NULLs. These cases have synthetic tests and still need live comparison.
+
+A comparison may also have a subquery on each side. Both can refer to the outer row, and each must return at most one row. An empty result supplies NULL values. Returning multiple rows raises error 1242. Use IN when matching a set of rows.
+
+```sql
+SELECT e.id,
+       (SELECT e.category, e.id) =
+       (SELECT c.category, c.id FROM chosen AS c WHERE c.id = e.id) AS same_pair
+FROM events AS e
+ORDER BY e.id
+```
+
+## Subtotals and grand totals
+
+```sql
+CREATE TABLE sales(region INT, shop INT, amount INT);
+INSERT INTO sales VALUES (1,NULL,5),(1,2,3),(1,2,7),(2,2,9);
+SELECT region, shop, GROUPING(region,shop) AS mask,
+       COUNT(*) AS n, ROUND(AVG(amount),1) AS mean_amount
+FROM sales
+GROUP BY region,shop WITH ROLLUP
+HAVING SUM(amount) IS NOT NULL
+ORDER BY mask,region,shop;
+```
+
+The mask is 0 for each shop, 1 for each regional subtotal and 3 for the grand total. The rightmost argument supplies the low bit. The row with a missing shop number has mask 0. Its regional subtotal also has a NULL shop number and has mask 1. The grand total averages all four amounts and returns 6.0.
+
+Use `HAVING GROUPING(shop)=1` to keep only the subtotals and grand total. When the table is empty, a rollup produces no groups. A plain aggregate query without GROUP BY still returns one row. MyLiteDB stores the input rows and revisits them for each subtotal level, including for DISTINCT calculations.
+
+## Grouped collections
+
+```sql
+CREATE TABLE colors(id INT PRIMARY KEY, label VARCHAR(16), score INT);
+INSERT INTO colors VALUES (1,'red',3),(2,'blue',4),(3,'red',3),(4,'green',NULL);
+SELECT COUNT(DISTINCT label, score) AS pairs,
+       GROUP_CONCAT(DISTINCT label ORDER BY label DESC SEPARATOR '|') AS labels,
+       JSON_OBJECTAGG(label, score) AS scores
+FROM colors;
+```
+
+The query counts two distinct non-NULL pairs. The labels are `red|green|blue` because the concatenation uses only the label. The scores object contains red, blue and green, with a JSON null for green. JSON_OBJECTAGG rejects a NULL key. Duplicate keys keep the last value encountered. JSON_ARRAYAGG keeps NULL elements. Input order is unspecified, so avoid depending on a particular JSON array order or duplicate key winner.
+
+GROUP_CONCAT skips a row if any of its arguments is NULL. Use ORDER BY inside the function to control the sequence. The session variable `group_concat_max_len` defaults to 1024 bytes. When a result exceeds the limit, MyLiteDB cuts it at a UTF-8 boundary and reports the first truncation through SHOW WARNINGS. On empty input these collection functions return NULL and COUNT returns zero.
+
+## Comparison and set semantics
+
+A number compared to text can use the leading numeric part of the text, including a complete exponent. For example, `125 IN ('1.25e2units')` returns 1. Two text operands retain their collation. In a simple CASE, `WHEN NULL` never matches a NULL operand. Use `CASE WHEN value IS NULL THEN ...` for that test. The predicates `IS TRUE`, `IS FALSE` and `IS UNKNOWN` always return 0 or 1.
+
+For UNION, INTERSECT and EXCEPT the engine chooses a common comparison type for each column before counting duplicates, sorting and applying LIMIT. The engine considers declared columns and supported literals from both branches, including empty and all-NULL inputs. A NULL literal contributes no type of its own. For example, `SELECT 7 AS n EXCEPT SELECT 1.000 WHERE FALSE` returns `"7.000"`. An empty text branch can make the result sort as text. Parameters and expressions with unknown types still use runtime values. Conflicting collations can differ from MySQL. For example, `SELECT 1 AS n INTERSECT SELECT 1.00` yields one decimal value represented as the string `"1.00"`.
+
+## Recursive sequences and moving windows
+
+The recursive `LIMIT` includes the seed. The following query returns five rows. Each rolling total covers at most three rows. The first two totals are 1 and 3, and the final total is 12.
+
+```sql
+WITH RECURSIVE seq(n) AS (
+  SELECT 1 UNION ALL SELECT n+1 FROM seq LIMIT 5
+)
+SELECT n, SUM(n) OVER recent AS rolling,
+       LAG(n, 2, -1) OVER recent AS two_back
+FROM seq
+WINDOW recent AS (ORDER BY n ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+ORDER BY n
+```
+
+The recursive branch must read the CTE directly. The engine caps expansion at 1,000 recursive steps. Recursive ORDER BY and OFFSET remain unsupported.
+
+### Grouped analytics
+
+Windows run on the groups that survive HAVING. In this example the rank and total exclude teams with fewer than two sales. The final LIMIT changes how many teams are displayed and leaves the reported total unchanged.
+
+```sql
+SELECT team, SUM(x) AS total, STDDEV_POP(x) AS deviation,
+       RANK() OVER (ORDER BY SUM(x) DESC) AS team_rank,
+       SUM(COUNT(*)) OVER () AS sales_count
+FROM sales
+GROUP BY team
+HAVING COUNT(*) >= 2
+ORDER BY total DESC, team
+LIMIT 10
+```
+
+Grouping on a primary key or a non-null unique key allows other fields of that single table in the result. A WHERE equality can fix one part of a composite key. For example, with a primary key on `(team, id)`, this query can select `x` because the filter fixes `team` and the group fixes `id`.
+
+```sql
+SELECT id, x, COUNT(*) AS n
+FROM scores
+WHERE team = ?
+GROUP BY id
+ORDER BY x
+```
+
+A nullable unique key needs a filter that excludes NULL, such as `WHERE code IS NOT NULL`. Conjunctions can also fix a field across the whole query, as in `SELECT team, SUM(x) FROM scores WHERE team = 1`. The engine does not infer dependencies through OR branches, rollups, functional indexes or prefix indexes.
+
+### Grouping a joined report
+
+If `teams.team` is a primary key, the following query can display the team name for each group. The left join also keeps visits with no matching team.
+
+```sql
+SELECT v.team, t.name, SUM(v.score) AS total
+FROM visits AS v LEFT JOIN teams AS t ON v.team = t.team
+GROUP BY v.team
+ORDER BY v.team
+```
+
+Grouping by `t.team` instead can combine several unmatched visits under one NULL key. MyLiteDB rejects selecting `v.team` in that case. Additional conditions in ON can also affect whether a match exists. For example, adding `AND v.score > 3` can give different team names or NULLs within one group.
+
+With an inner join, equality between compatible fields can establish a dependency in either direction. MyLiteDB follows these equalities through complete unique keys across multiple base tables. Keep matching key types consistent. Two distinct text keys such as `'1'` and `'01'` may both match the number 1.
+
+A named window can inherit a partition and add an order. A further window can add a frame. For example, use `WINDOW by_team AS (PARTITION BY team), by_id AS (by_team ORDER BY id)` with `NTH_VALUE(x,2) OVER (by_id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)`. LAG and LEAD use partition positions, including rows outside the frame. Their offsets and defaults can be constants or bound parameters.
+
+Named windows share bound parameters in their partition keys, ordering expressions and frame bounds. A window function can appear in a scalar expression or directly in ORDER BY. Window results become available after HAVING. Use a derived table if you need to filter by rank.
+
+The following query reports each change from the previous reading and collects the two latest readings within each team. The first change is NULL because there is no earlier reading.
+
+```sql
+SELECT id, n - LAG(n) OVER seq AS change_n,
+       JSON_ARRAYAGG(n) OVER recent AS readings,
+       JSON_OBJECTAGG(label, n) OVER recent AS last_by_label
+FROM ticks
+WINDOW seq AS (PARTITION BY team ORDER BY id),
+       recent AS (seq ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+ORDER BY team, id
+```
+
+Both JSON aggregates return SQL NULL for an empty frame. A frame containing one NULL reading produces `[null]` in JSON_ARRAYAGG. An object key cannot be NULL. When labels repeat, the last row in the ordered frame supplies the value. Include a unique ordering field to break ties. Keep frames small when returning JSON for every row because the results can grow quadratically.
+
+### Choosing a window frame
+
+`ROWS` counts positions. `RANGE` compares ordering values and includes ties at both boundaries. An offset requires one ordering expression. Numeric offsets accept decimal values. Date and time offsets accept nonnegative intervals, including compound units.
+
+```sql
+SELECT id, price,
+       COUNT(*) OVER (ORDER BY price RANGE 0.20 PRECEDING) AS nearby_prices,
+       SUM(price) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 MONTH PRECEDING
+                                      AND CURRENT ROW) AS month_total
+FROM samples
+ORDER BY id
+```
+
+For a price of 0.30, the first frame includes every price from 0.10 through 0.30. With descending order, PRECEDING reaches higher prices. For March 31, 2024, the second frame begins on February 29. Use `INTERVAL ? DAY` to bind a day count. Use MICROSECOND for subsecond bounds. SECOND accepts fractions up to six digits. A compound interval groups adjacent fields. For example, `INTERVAL '1 02:30' DAY_MINUTE` spans one day, two hours and thirty minutes. Short values fill the smallest fields first, so `INTERVAL '2:03' DAY_SECOND` spans two minutes and three seconds.
+
+```sql
+SELECT DATE_ADD('2024-01-31', INTERVAL '0-1' YEAR_MONTH);
+SELECT id, COUNT(*) OVER (ORDER BY d RANGE BETWEEN
+  INTERVAL '1:00' HOUR_MINUTE PRECEDING AND
+  INTERVAL '0.000001' SECOND_MICROSECOND FOLLOWING) AS n
+FROM events;
+```
+
+The first query returns February 29, 2024. The second includes rows from one hour before each timestamp through one microsecond after it. Bind compound values as strings to preserve leading and trailing zeros.
+
+NTILE assigns extra rows to earlier buckets. Sample statistics return NULL for fewer than two non-null inputs. Population statistics return zero for one input and NULL for no inputs.
+
+### Renaming referenced keys
+
+Within a schema, `RENAME TABLE` and `ALTER TABLE ... RENAME COLUMN` update foreign-key references in ordinary table definitions, including qualified references from another schema. Check `SHOW CREATE TABLE` on dependent tables before replaying a migration. Moving tables across schemas, rewriting views or stored programs, and ALTER on extended definitions remain outside this support.
 
 ## Writing rows and handling conflicts
 
@@ -248,7 +641,7 @@ The result is one order with seven units available. Dropping the selected databa
 
 ## Shared sessions and stored objects
 
-Use `FOR SHARE` for a shared row lock. Within a transaction, another reader can acquire the same shared lock. A competing `FOR UPDATE NOWAIT` fails until the other reader releases it. Named locks acquired with `GET_LOCK(name, 0)` belong to the connection. Repeated acquisitions require matching releases. Commit and rollback preserve them. Reset or close releases them. Use a timeout of zero because positive waits are not implemented.
+Use `FOR SHARE` for a shared row lock. Within a transaction, another reader can acquire the same shared lock. A competing `FOR UPDATE NOWAIT` fails until the other reader releases it. Named locks acquired with `GET_LOCK(name, 0)` belong to the connection. Repeated acquisitions require matching releases. Commit and rollback preserve them. Reset or close releases them. The native wire server retries a busy GET_LOCK while the timeout is pending. A timeout of zero returns immediately. Use zero for synchronous embedded calls. RELEASE_ALL_LOCKS() releases acquisitions owned by the current connection, including repeated acquisitions.
 
 The npm package exports `MyLiteDB` from `mylitedb` and `initMyLiteDB` from `mylitedb/browser`. TypeScript declarations describe object rows, array rows, prepared statements and SQL errors. The native socket executable is distributed separately.
 
@@ -284,7 +677,32 @@ try {
 }
 ```
 
-The Rust API uses `Database::session()`. Open shared sessions outside transactions without temporary tables. Use SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED or REPEATABLE READ before BEGIN. A shared REPEATABLE READ transaction establishes its snapshot on its first consistent read. Locking reads and writes use current committed rows. Disjoint updates can merge on commit. Single-table locking reads support FOR UPDATE, NOWAIT and SKIP LOCKED. Embedded conflicting writes return 1205 immediately. NOWAIT returns 3572. The server uses the session innodb_lock_wait_timeout value for blocked writes, defaulting to 50 seconds. It can detect cycles and abort a victim with 1213. Roll back failed transactions before retrying. Commit, full rollback, reset and close release locks. A new BEGIN and ordinary non-temporary table DDL commit pending shared writes. Locking reads support LIMIT with simple column ordering. Shared handles do not support temporary tables.
+The Rust API uses `Database::session()`. Open shared sessions outside transactions without temporary tables. Use `SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED` or `REPEATABLE READ` before `BEGIN`. Omit `SESSION` to change only the next transaction. A chained transaction inherits the active isolation level. A regular commit or rollback ends the override. A shared REPEATABLE READ transaction establishes its snapshot on its first consistent read. Locking reads and writes use current committed rows. Disjoint updates can merge on commit. Single-table locking reads support FOR UPDATE, NOWAIT and SKIP LOCKED. Embedded conflicting writes return 1205 immediately. NOWAIT returns 3572. The server uses the session innodb_lock_wait_timeout value for blocked writes, defaulting to 50 seconds. It can detect cycles and abort a victim with 1213. Roll back failed transactions before retrying. Commit, full rollback, reset and close release locks. A new BEGIN and ordinary non-temporary table DDL commit pending shared writes. Locking reads support LIMIT with simple column ordering. Shared handles do not support temporary tables.
+
+### Reading statement results
+Use the same connection for the write and the following query.
+
+```sql
+CREATE TABLE tickets(id INT AUTO_INCREMENT PRIMARY KEY, team INT);
+INSERT INTO tickets(team) VALUES (4), (4), (7);
+SELECT LAST_INSERT_ID() AS first_id, ROW_COUNT() AS inserted;
+SELECT team AS team_id, COUNT(1) AS tickets
+FROM tickets GROUP BY team_id ORDER BY 2 DESC;
+```
+
+The first query reports 1 and 3. A further ROW_COUNT() after a result set returns -1. An explicit id leaves the remembered generated id unchanged. A manual rollback preserves the session value. Reset clears it. The setter form saves a value for the connection when its expression is evaluated.
+
+```sql
+CREATE TABLE metrics(id INT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(16) UNIQUE, n INT);
+INSERT INTO metrics VALUES (12,'existing',3);
+INSERT INTO metrics(label,n) VALUES ('existing',3)
+ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id), n=3;
+SELECT LAST_INSERT_ID() AS existing_id;
+UPDATE metrics SET n=LAST_INSERT_ID(n+1) WHERE id=12;
+SELECT LAST_INSERT_ID() AS new_count;
+```
+
+The upsert returns id 12 even though the row is unchanged. The counter update returns 4. Clients can read either value from the write result's insertId or query LAST_INSERT_ID() on the same connection. A trigger's setter does not replace the caller's value. Avoid mixing the getter and setter within one statement or relying on the value after an error.
 
 ### Calling an integer procedure
 
@@ -318,7 +736,9 @@ try {
 
 Use `INOUT` for an integer session variable that supplies an input and receives a new value. OUT and INOUT values become visible after successful completion. The engine limits each procedure call to 100,000 execution steps, including branches and assignments. This protects synchronous callers from unbounded loops. Exceeding the limit raises error 1317.
 
-BEFORE INSERT and UPDATE triggers accept one SET NEW.column assignment. AFTER triggers accept a single write. Writes through views require a simple SELECT * from one table and can include a filter. Use explicit columns in read-only views for stable results across schema changes.
+A labeled loop can use `ITERATE label` to start its next iteration and `LEAVE label` to exit. Declare integer variables first, cursors second, and handlers last. Use a `CONTINUE HANDLER FOR NOT FOUND` to detect exhaustion. The cursor supports `FETCH c INTO v`, `FETCH FROM c INTO v`, and `FETCH NEXT FROM c INTO v`. See the [cursor tests](tests/phases96.rs) for a complete example.
+
+BEFORE INSERT and UPDATE triggers accept comma-separated assignments in a single SET statement. Each assignment sees the preceding changes to NEW, while OLD retains the original row. AFTER triggers accept a single write. Writes through views require a simple SELECT * from one table and can include a filter. Use explicit columns in read-only views for stable results across schema changes.
 
 ## Limits
 

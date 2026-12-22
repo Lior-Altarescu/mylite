@@ -15,6 +15,7 @@ pub(super) fn precision(spec: ExactNumberInfo) -> Result<(u32, u32)> {
     Ok((p as u32, s as u32))
 }
 
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 struct Foreign {
     fields: Vec<usize>,
     parent: ObjectName,
@@ -23,6 +24,7 @@ struct Foreign {
     update: Option<Action>,
 }
 #[derive(Default)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Rules {
     pub defaults: BTreeMap<usize, Term>,
     pub generated: BTreeMap<usize, Term>,
@@ -224,6 +226,57 @@ impl Database {
         }
         Ok(())
     }
+    // Update both the replayable DDL and the bound constraints in the same
+    // statement draft. A failed rebind leaves the original schema untouched.
+    pub(crate) fn rename_references(
+        &mut self,
+        parent: &str,
+        table: Option<&Ident>,
+        column: Option<(&Ident, &Ident)>,
+    ) -> Result<()> {
+        for (key, child) in self.tables.clone().iter() {
+            let owner = schema::parts(key).0;
+            if !child.rules.foreign.iter().any(|fk| {
+                schema::parent(owner, &fk.parent).as_deref() == Ok(parent)
+            }) {
+                continue;
+            }
+            require(child.options.original.is_none(), "extended foreign key definition")?;
+            let rewrite = |target: &mut ObjectName, fields: &mut Vec<Ident>| -> Result<()> {
+                if schema::parent(owner, target)? == parent {
+                    if let Some(name) = table {
+                        *target.0.last_mut().ok_or("missing parent table")? = name.clone();
+                    }
+                    if let Some((from, to)) = column {
+                        for field in fields {
+                            if field.value.eq_ignore_ascii_case(&from.value) {
+                                *field = to.clone();
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let mut ddl = child.ddl().clone();
+            for constraint in &mut ddl.constraints {
+                if let TableConstraint::ForeignKey { foreign_table, referred_columns, .. } = constraint {
+                    rewrite(foreign_table, referred_columns)?;
+                }
+            }
+            for column in &mut ddl.columns {
+                for option in &mut column.options {
+                    if let ColumnOption::ForeignKey { foreign_table, referred_columns, .. } = &mut option.option {
+                        rewrite(foreign_table, referred_columns)?;
+                    }
+                }
+            }
+            let mut next = child.clone();
+            next.definition = Some(std::rc::Rc::new(ddl));
+            next.rules = std::rc::Rc::new(Rules::bind(&next)?);
+            self.tables.insert_mut(key.clone(), next);
+        }
+        Ok(())
+    }
     // Apply referential actions only to keys changed by this statement.
     pub(crate) fn references(&mut self, old: &Self, mutations: bool) -> Result<()> {
         let mut previous = old.tables.clone();
@@ -282,11 +335,11 @@ impl Database {
                             .get(&parent_key)
                             .filter(|_| mutations)
                             .ok_or("1452 23000 foreign key violation")?;
-                        let pid = prior
-                            .rows
-                            .iter()
-                            .find(|(_, r)| key(r, &fields) == value)
-                            .map(|(id, _)| *id)
+                        let pid = prior.indexes.values()
+                            .find(|index| index.unique && index.fields == fields
+                                && index.prefixes.iter().all(Option::is_none))
+                            .and_then(|index| index.entries.get(&value))
+                            .and_then(|bucket| bucket.iter().next().copied())
                             .ok_or("1452 23000 foreign key violation")?;
                         let replacement = parent.rows.get(&pid);
                         let action = if replacement.is_some() {
@@ -306,6 +359,10 @@ impl Database {
                         changed = true;
                         let mut child = self.table(name)?.clone();
                         for (id, target) in actions {
+                            interrupt::check()?;
+                            if self.shared.is_some() {
+                                self.touched.push((name.clone(), id));
+                            }
                             let Some(mut row) = child.rows.get(&id).cloned() else {
                                 continue;
                             };

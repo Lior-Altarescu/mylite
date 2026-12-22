@@ -129,5 +129,17 @@ pub(super) fn numeric_prefix(value: &Cell) -> Result<Cell> {
     if !prefix.bytes().any(|b| b.is_ascii_digit()) {
         return Ok(Real(rust_decimal::Decimal::ZERO));
     }
+    // Only consume the exponent when it includes at least one digit.
+    if matches!(t.as_bytes().get(end), Some(b'e' | b'E')) {
+        let mut start = end + 1;
+        if matches!(t.as_bytes().get(start), Some(b'+' | b'-')) {
+            start += 1;
+        }
+        let digits = t[start..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            return rust_decimal::Decimal::from_scientific(&t[..start + digits])
+                .map(Real).map_err(|_| "numeric overflow".into());
+        }
+    }
     Ok(Real(prefix.parse().map_err(|_| "numeric overflow")?))
 }

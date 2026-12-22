@@ -65,7 +65,7 @@ impl Database {
         other.manual_commit = false;
         other.zone = None;
         other.read_committed = false;
-        other.lock_timeout = Some(self.lock_wait_seconds());
+        other.inherit_variables();
         other.relaxed = false;
         other.mode = None;
         other.shared = Some(Session::fresh(hub, other.session_id));
@@ -173,10 +173,35 @@ impl Database {
         q.locks.clear();
         Ok((
             nowait,
-            (!self.read_committed && q.limit.is_none()).then_some((name, filter)),
+            (!self.current_read_committed() && q.limit.is_none()).then_some((name, filter)),
         ))
     }
     pub(super) fn command(&mut self, c: Command, args: &[Value], arrays: bool) -> Result<Value> {
+        // The wire scheduler retries a waiting query from the beginning. Undo
+        // earlier lock operations in the same projection before yielding.
+        let snapshot = self.advisory.get().filter(|a| self.wire_columns
+            && !a.locks.borrow().is_empty()
+            && matches!(&c, Command::Sql(Statement::Query(q), _)
+                if matches!(&*q.body, SetExpr::Select(s) if s.projection.len() > 1)))
+            .map(|a| (a.locks.clone(), a.locks.borrow().clone()));
+        let result = self.dispatch(c, args, arrays);
+        if result.as_ref().is_err_and(|e| e == LOCK_WAIT_PENDING) {
+            if let Some((locks, previous)) = snapshot {
+                *locks.borrow_mut() = previous;
+            }
+        }
+        if let Ok(value) = &result {
+            self.row_count = if value.get("rows").is_some() {
+                -1
+            } else if !self.found_rows && value.get("changedRows").is_some() {
+                value["changedRows"].as_i64().unwrap_or(0)
+            } else {
+                value["affectedRows"].as_i64().unwrap_or(0)
+            };
+        }
+        result
+    }
+    fn dispatch(&mut self, c: Command, args: &[Value], arrays: bool) -> Result<Value> {
         if self.blocker.is_none() && self.wait_elapsed.is_none() {
             self.server.count(&c)
         }
@@ -186,13 +211,16 @@ impl Database {
             return self.admin(&t, arrays);
         }
         self.authorize(&c)?;
+
         self.blocker = None;
         if let Command::Warnings(request) = c {
             require(args.is_empty(), "unused parameters")?;
             return Ok(self.show_warnings(arrays, request));
         }
         let reading = matches!(&c, Command::Sql(Statement::Query(_), _));
-        if !reading {
+        if reading {
+            self.concat_cut = Some(Default::default());
+        } else {
             self.warnings.clear();
             self.has_error = false;
         }
@@ -200,6 +228,9 @@ impl Database {
         self.server.observe(self);
         if reading {
             self.warnings.clear();
+            if let Some(row) = self.concat_cut.take().and_then(|cut| cut.get()) {
+                self.warnings.push((1260, format!("Row {row} was cut by GROUP_CONCAT()")));
+            }
             self.has_error = false;
         }
         if let Err(msg) = &result {
@@ -261,10 +292,32 @@ impl Database {
         }
         if let Command::Sql(stmt, _) = &c {
             use Statement::*;
+            if let SetTransaction {
+                modes,
+                snapshot: None,
+                session,
+            } = stmt
+            {
+                require(args.is_empty(), "unexpected transaction parameters")?;
+                require(self.transaction.is_none(), "1568 25001 active transaction")?;
+                use TransactionIsolationLevel::{ReadCommitted, RepeatableRead};
+                let level = match modes.as_slice() {
+                    [TransactionMode::IsolationLevel(ReadCommitted)] => true,
+                    [TransactionMode::IsolationLevel(RepeatableRead)] => false,
+                    _ => return Err("1235 42000 Unsupported transaction characteristics".into()),
+                };
+                if *session {
+                    self.read_committed = level;
+                } else {
+                    self.next_read_committed = Some(level);
+                }
+                return Ok(json!({"affectedRows":0}));
+            }
             let implicit_commit = matches!(
                 stmt,
                 CreateDatabase { .. }
                     | AlterTable { .. }
+                    | CreateView { .. }
                     | CreateIndex(_)
                     | Truncate { .. }
                     | Drop {
@@ -284,11 +337,16 @@ impl Database {
                 stmt,
                 Insert(_) | Update { .. } | Delete(_) | Savepoint { .. } | Call(_)
             ) || matches!(stmt,Query(q) if !matches!(q.body.as_ref(),SetExpr::Select(s) if s.from.is_empty()));
+            if access && !self.manual_commit && self.transaction.is_none() {
+                // Autocommit statements also consume a pending isolation override.
+                self.next_read_committed = None;
+            }
             if self.manual_commit && access && self.transaction.is_none() {
                 self.refresh();
                 self.begin();
             }
         }
+        self.check_table_locks(&c)?;
         collation::begin_statement(self.connection_collation);
         numbers::begin_statement(self.mode.as_deref());
         temporal::begin_statement(self.zone.as_deref(), self.mode.as_deref());
@@ -318,7 +376,7 @@ impl Database {
         );
         let consistent = active
             && !locking
-            && !draft.read_committed
+            && !draft.current_read_committed()
             && matches!(&c, Command::Sql(Statement::Query(_), _));
         let current = locking
             || matches!(
@@ -333,7 +391,10 @@ impl Database {
                 .transaction
                 .as_ref()
                 .is_some_and(|tx| tx.view.is_none());
-        if active && !aborting && (draft.read_committed || finishing || current || initial) {
+        if active
+            && !aborting
+            && (draft.current_read_committed() || finishing || current || initial)
+        {
             if let Some(session) = &draft.shared {
                 let hub = session.hub.borrow();
                 if session.revision != hub.revision {
@@ -564,7 +625,19 @@ impl Advisory {
     pub(super) fn reset(&mut self) {
         self.owner = Rc::new(());
     }
-    pub(super) fn apply(&self, id: u32, function: &str, args: &[Cell]) -> Result<Cell> {
+    pub(super) fn release_all(&self) -> Cell {
+        let me = Rc::downgrade(&self.owner);
+        let mut count = 0i64;
+        self.locks.borrow_mut().retain(|_, (owner, _, depth)| {
+            if owner.ptr_eq(&me) {
+                count += i64::from(*depth);
+                return false;
+            }
+            owner.strong_count() > 0
+        });
+        Cell::Num(count)
+    }
+    pub(super) fn apply(&self, db: &Database, function: &str, args: &[Cell]) -> Result<Cell> {
         use Cell::*;
         require(
             args.len() == if function == "GET_LOCK" { 2 } else { 1 },
@@ -587,7 +660,7 @@ impl Advisory {
         let Some((owner, holder, count)) = locks.get_mut(&key) else {
             return Ok(match function {
                 "GET_LOCK" => {
-                    locks.insert(key, (me, id, 1));
+                    locks.insert(key, (me, db.session_id, 1));
                     Num(1)
                 }
                 "IS_FREE_LOCK" => Num(1),
@@ -597,6 +670,15 @@ impl Advisory {
         Ok(match function {
             "IS_FREE_LOCK" => Num(0),
             "IS_USED_LOCK" => Num(*holder as i64),
+            "GET_LOCK" if !owner.ptr_eq(&me) && db.wire_columns => {
+                let value = args[1].json();
+                let seconds = value.as_f64().or_else(|| value.as_str()?.parse().ok())
+                    .filter(|s| s.is_finite()).ok_or("1210 HY000 Incorrect timeout")?;
+                if seconds < 0. || db.wait_elapsed.unwrap_or_default().as_secs_f64() < seconds {
+                    return Err(LOCK_WAIT_PENDING.into());
+                }
+                Num(0)
+            }
             _ if !owner.ptr_eq(&me) => Num(0),
             "GET_LOCK" => {
                 *count = count.checked_add(1).ok_or("lock count overflow")?;

@@ -4,7 +4,9 @@ use super::*;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Options {
+    pub bounds: WriteBounds,
     pub binary_fields: Vec<String>,
     pub partition: Vec<Token>,
     pub no_default: BTreeSet<String>,
@@ -287,12 +289,256 @@ fn extended(tokens: &[Token]) -> Result<(Statement, Options)> {
             }
         }
     }
+    let (stmt, bounds) = statement_tokens(cleaned)?;
+    opts.bounds = bounds;
+    Ok((stmt, opts))
+}
+
+#[derive(Clone, Default)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct WriteBounds {
+    pub order: Vec<OrderByExpr>,
+    pub limit: Option<Token>,
+}
+
+// MySQL's single-row SET syntax has the same insertion and conflict
+// semantics as an explicit column list with one VALUES row.
+fn insert_set(tokens: &mut Vec<Token>) -> Result<()> {
+    let mut start = 1;
+    for keyword in ["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE", "INTO"] {
+        if tokens.get(start).is_some_and(|t| word(t) == keyword) {
+            start += 1;
+        }
+    }
+    start += 1;
+    if tokens.get(start) == Some(&Token::Period) {
+        start += 2;
+    }
+    if !tokens.get(start).is_some_and(|t| word(t) == "SET") {
+        return Ok(());
+    }
+    let err = "1064 42000 Invalid INSERT SET assignment";
+    let mut columns = vec![Token::LParen];
+    let mut values = vec![Token::LParen];
+    let mut i = start + 1;
+    loop {
+        let [column @ Token::Word(_), Token::Eq, ..] = &tokens[i..] else {
+            return Err(err.into());
+        };
+        columns.push(column.clone());
+        i += 2;
+        let from = i;
+        while i < tokens.len() {
+            if tokens[i] == Token::LParen {
+                i = closing(tokens, i)? + 1;
+            } else if tokens[i] == Token::Comma || matches!(word(&tokens[i]).as_str(), "ON" | "AS") {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        require(i > from, err)?;
+        values.extend_from_slice(&tokens[from..i]);
+        if tokens.get(i) != Some(&Token::Comma) {
+            break;
+        }
+        columns.push(Token::Comma);
+        values.push(Token::Comma);
+        i += 1;
+    }
+    columns.extend([Token::RParen, Token::make_keyword("VALUES")]);
+    values.push(Token::RParen);
+    tokens.splice(start..i, columns.into_iter().chain(values));
+    Ok(())
+}
+
+// sqlparser accepts only single field names as MySQL interval qualifiers.
+// Temporarily carry the compound unit in a tuple with the original expression.
+// The parser still handles the quantity and its placeholders. Remove the marker
+// before binding so expression labels and stored SQL use the MySQL spelling.
+fn compound_intervals(tokens: &mut Vec<Token>) -> Result<bool> {
+    let mut changed = false;
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if !matches!(&tokens[i], Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("interval")) {
+            i += 1;
+            continue;
+        }
+        let start = i+1;
+        let mut end = start;
+        if matches!(tokens[end], Token::Plus | Token::Minus) { end += 1; }
+        if tokens[end] == Token::LParen {
+            end = closing(tokens, end)?+1;
+        } else {
+            end += 1;
+            while tokens.get(end) == Some(&Token::Period) && matches!(tokens.get(end+1), Some(Token::Word(_))) {
+                end += 2;
+            }
+            if tokens.get(end) == Some(&Token::LParen) {
+                end = closing(tokens, end)?+1;
+            }
+        }
+        let Some(unit) = tokens.get(end).map(word) else { break };
+        if temporal::compound(&unit) {
+            tokens.splice(end..=end, [
+                Token::Comma, Token::SingleQuotedString(format!("\0unit:{unit}")),
+                Token::RParen, Token::make_keyword("DAY"),
+            ]);
+            tokens.insert(start, Token::LParen);
+            changed = true;
+        }
+        i += 1;
+    }
+    Ok(changed)
+}
+
+fn restore_intervals(stmt: &mut Statement) {
+    let _ = visit_expressions_mut(stmt, |e| {
+        if let Expr::Interval(interval) = e {
+            if let Expr::Tuple(items) = interval.value.as_mut() {
+                if let [_, Expr::Value(Literal::SingleQuotedString(tag))] = items.as_slice() {
+                    if let Some(unit) = tag.strip_prefix("\0unit:").filter(|u| temporal::compound(u)) {
+                        interval.leading_field = Some(DateTimeField::Custom(Ident::new(unit)));
+                        *interval.value = items.remove(0);
+                    }
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+}
+
+// Keep write bounds outside sqlparser's AST. UPDATE lacks these clauses and
+// DELETE can otherwise normalize LIMIT ALL into an unrestricted write.
+pub(crate) fn statement_tokens(mut tokens: Vec<Token>) -> Result<(Statement, WriteBounds)> {
+    let mut bounds = WriteBounds::default();
+    // MySQL permits alias.* in a DELETE target list.
+    if matches!(tokens.as_slice(), [d, t, ..] if word(d) == "DELETE" && word(t) != "FROM") {
+        let mut i = 1;
+        while matches!(tokens.get(i), Some(Token::Word(_))) {
+            i += 1;
+            if matches!(tokens.get(i..i+2), Some([Token::Period, Token::Mul])) {
+                tokens.drain(i..i+2);
+            }
+            if tokens.get(i) != Some(&Token::Comma) {
+                break;
+            }
+            i += 1;
+        }
+    }
+    // Normalize DELETE FROM a,b USING ... before authorization.
+    if matches!(tokens.as_slice(), [d, f, ..] if word(d) == "DELETE" && word(f) == "FROM") {
+        let mut i = 2;
+        while matches!(tokens.get(i), Some(Token::Word(_))) {
+            i += 1;
+            if tokens.get(i).is_some_and(|t| word(t) == "USING") {
+                tokens.remove(1);
+                tokens[i - 1] = Token::make_keyword("FROM");
+                break;
+            }
+            if tokens.get(i) != Some(&Token::Comma) {
+                break;
+            }
+            i += 1;
+        }
+    }
+    if tokens.first().is_some_and(|t| matches!(word(t).as_str(), "INSERT" | "REPLACE")) {
+        insert_set(&mut tokens)?;
+    }
+    if tokens.first().is_some_and(|t| matches!(word(t).as_str(), "UPDATE" | "DELETE")) {
+        // Normalize comma-separated write sources into explicit cross joins.
+        // Skip nested expressions and stop at the assignment or predicate.
+        let mut sources = word(&tokens[0]) == "UPDATE";
+        let mut delete_target = !sources && tokens.get(1).is_some_and(|t| word(t) != "FROM");
+        let mut order = None;
+        let mut i = 1;
+        while i < tokens.len() {
+            if tokens[i] == Token::LParen {
+                i = closing(&tokens, i)? + 1;
+                continue;
+            }
+            if tokens[i - 1] != Token::Period {
+                if delete_target && word(&tokens[i]) == "FROM" {
+                    sources = true;
+                    delete_target = false;
+                }
+                if matches!(word(&tokens[i]).as_str(), "SET" | "WHERE" | "ORDER" | "LIMIT") {
+                    sources = false;
+                }
+                if sources && tokens[i] == Token::Comma {
+                    tokens.splice(i..i+1, [Token::make_keyword("CROSS"), Token::make_keyword("JOIN")]);
+                    i += 2;
+                    continue;
+                }
+                if word(&tokens[i]) == "LIMIT" {
+                    let err = "1064 42000 Invalid write LIMIT";
+                    let [limit] = &tokens[i + 1..] else { return Err(err.into()) };
+                    require(
+                        matches!(limit, Token::Number(n, false) if n.parse::<u64>().is_ok())
+                            || matches!(limit, Token::Placeholder(p) if p == "?"),
+                        err,
+                    )?;
+                    bounds.limit = Some(limit.clone());
+                    tokens.truncate(i);
+                    break;
+                }
+                if word(&tokens[i]) == "ORDER" && tokens.get(i + 1).is_some_and(|t| word(t) == "BY") {
+                    require(order.is_none(), "1064 42000 Duplicate ORDER BY")?;
+                    order = Some(i);
+                }
+            }
+            i += 1;
+        }
+        if let Some(start) = order {
+            let mut parser = Parser::new(&MySqlDialect {}).with_tokens(tokens[start + 2..].to_vec());
+            loop {
+                let key = parser.parse_order_by_expr().map_err(|e| format!("1064 42000 {e}"))?;
+                require(key.nulls_first.is_none(), "1064 42000 Invalid write ordering")?;
+                bounds.order.push(key);
+                if !parser.consume_token(&Token::Comma) {
+                    break;
+                }
+            }
+            require(parser.peek_token().token == Token::EOF, "1064 42000 Invalid write ordering")?;
+            tokens.truncate(start);
+        }
+    }
+    if tokens.iter().any(|t| matches!(t,Token::Word(w) if w.value.eq_ignore_ascii_case("ROLLUP"))) {
+        // The MySQL dialect in sqlparser lacks WITH ROLLUP. Wrap only the
+        // matching GROUP BY list, including inside derived queries and views.
+        let mut depth = 0usize;
+        let mut groups = BTreeMap::new();
+        let mut i = 0;
+        while i + 1 < tokens.len() {
+            match tokens[i] {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    groups.remove(&depth);
+                    depth = depth.saturating_sub(1);
+                }
+                _ if word(&tokens[i]) == "GROUP" && word(&tokens[i+1]) == "BY" => {
+                    groups.insert(depth, i+2);
+                }
+                _ if word(&tokens[i]) == "WITH" && word(&tokens[i+1]) == "ROLLUP" => {
+                    let start = groups.remove(&depth).ok_or("1064 42000 Missing GROUP BY")?;
+                    tokens.splice(i..i+2, [Token::RParen]);
+                    tokens.splice(start..start, [Token::make_keyword("ROLLUP"), Token::LParen]);
+                    i += 2;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    let compounds = compound_intervals(&mut tokens)?;
     let mut parsed = Parser::new(&MySqlDialect {})
-        .with_tokens(cleaned)
+        .with_tokens(tokens)
         .parse_statements()
         .map_err(|e| format!("1064 42000 {e}"))?;
     require(parsed.len() == 1, "expected one statement")?;
-    Ok((parsed.pop().unwrap(), opts))
+    let mut stmt = parsed.pop().unwrap();
+    if compounds { restore_intervals(&mut stmt); }
+    Ok((stmt, bounds))
 }
 
 pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
@@ -304,6 +550,13 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
         "REVOKE",
         "PRIVILEGES",
         "INNODB_LOCK_WAIT_TIMEOUT",
+        "PERSIST",
+        "SET ",
+        "DELETE",
+        "UPDATE",
+        "LOCK TABLES",
+        "ANALYZE",
+        "MAX_EXECUTION_TIME",
         "GLOBAL",
         "STATUS",
         "PROCESSLIST",
@@ -362,7 +615,7 @@ pub(crate) fn parse(sql: &str) -> Result<Vec<program::Command>> {
                 && tokens[i - 1] == Token::SemiColon
                 && !tokens
                     .get(i + 1)
-                    .is_some_and(|t| matches!(word(t).as_str(), "IF" | "WHILE"))
+                    .is_some_and(|t| matches!(word(t).as_str(), "IF" | "WHILE" | "LOOP" | "REPEAT"))
             {
                 block = false
             }

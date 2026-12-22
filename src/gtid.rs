@@ -123,6 +123,9 @@ pub(super) fn calculate(name: &str, values: &[Cell]) -> Result<Cell> {
 // The wire owner retries a suspended scalar query after replication progresses.
 pub const PENDING: &str = "Internal GTID wait pending";
 impl Database {
+    pub fn interrupt_sleep(&mut self, v: bool) {
+        self.sleep_interrupted = v
+    }
     pub fn set_wait_elapsed(&mut self, elapsed: Option<std::time::Duration>) {
         self.wait_elapsed = elapsed;
     }

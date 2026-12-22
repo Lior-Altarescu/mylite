@@ -2,9 +2,80 @@
 
 The supported profiles are MySQL 8.4, 9.7, 26.7 and 26.10. Full MySQL compatibility remains open. Earlier release reports below retain their original scope.
 
+## Current local compatibility checks
+
+The Linux x64 run passed 189 native engine tests, eight wire tests and 269 server integration tests. Both WASM builds passed the offline suite in Node. Each profile passed 10,894 scalar cases, 952 GTID and application operations, 12 concurrency checks, eight ORM scenarios and the in-process and independent replication fixtures. The 100,000-row window check verified each row over five runs. These totals describe specific checks and cannot establish a percentage of MySQL compatibility.
+
+The [running window driver](examples/window_bench.rs) checked all 100,000 rows on each of five timed runs after warmup. The build before adding scalar window expressions took 231.224, 233.555, 247.747, 279.607 and 349.221 ms with a peak of 140,976 KiB. A first implementation that copied all window inputs measured 340.202 ms median and 172,176 KiB peak. The previous local benchmark binary measured 232.944 ms median and 140,520 KiB peak in the same session. The revised implementation reads plain fields directly when grouping and HAVING are absent. These individual process measurements vary with host load.
+
+The [statistics benchmark](examples/statistics_bench.rs) measures one prepared query for running population variance and 256-row sliding sample standard deviation. Each size used a fresh process with one warmup and three timed runs. The driver checked every row against independent integer calculations outside the timed section. On this Linux x64 worker, switching from full frame rescans to incremental exact sums reduced the 4,000-row median from 560.514 to 14.115 ms. At 100,000 rows the new build took 377.902, 397.899 and 417.204 ms. These are local engine measurements on synthetic data.
+
+Use the following commands on Linux x64 with the dependencies already installed. Cargo and npm stay offline. The native server binds to loopback or private Unix sockets. The JavaScript harness drives the Rust implementation, including the Node and web WASM artifacts.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target" CARGO_NET_OFFLINE=true npm_config_offline=true
+cargo test --locked --release
+cargo run --locked --release --example window_bench -- 100000
+cargo run --locked --release --example statistics_bench -- 100000
+cargo test --locked --release --manifest-path wire/Cargo.toml
+cargo build --locked --release --manifest-path wire/Cargo.toml
+cp target/release/mylite-wire bin/mylite-wire
+sh build.sh
+npm run test:local
+```
+
+| Area | Covered by synthetic fixtures | Remaining limits |
+| --- | --- | --- |
+| [Query execution](tests/compatibility_queries.rs) | Qualified outer references, nested scalar subqueries, CASE and EXISTS, parameter reuse and NULL membership. A matrix checks 600 combinations of set operators, multiplicities and profiles. | Set coercion relies on available row values. |
+| [Correlated reads and writes](tests/subquery_scope.rs) | Nearest enclosing scope, qualified and unqualified references, nested queries, CTEs, views, schema changes and typed parameters. UPDATE and DELETE cover rollback, scalar cardinality errors, source privileges and explicit read locks. | The write path rejects self-reads through materialized derived tables. |
+| [Joined writes](tests/joined_writes.rs) | Single and multi-target UPDATE and DELETE, later targets, comma sources, mixed numeric and text keys with and without indexes, self-joins, derived sources, left anti-joins, right joins, source permissions, trigger rollback and prepared parameter order. The independent Rust matrix checks 448 writes with duplicate and NULL keys across four profiles. | A joined write needs distinct base tables for its targets. Qualify assignments to later targets. The join can materialize many rows before filtering. |
+| [Quantified comparisons](tests/quantified.rs) | ANY, SOME and ALL, correlated subqueries, NULLs, empty sets, parameter order and rollback. The Rust fixture checks 4,608 prepared executions covering six operators across all profiles. | Scalar operands only. LIMIT inside a direct IN, ALL, ANY or SOME subquery raises error 1235. |
+| [Row comparisons](tests/tuples.rs) | Tuple and ROW syntax, correlated multi-column subqueries, IN lists, NULL handling, parameter order and statement rollback. A Rust matrix checks seven operators on 1,024 prepared executions across four profiles. | A row constructor cannot be projected as a scalar value. |
+| [Nested row predicates](tests/nested_rows.rs) | Nested tuple and ROW syntax, shape validation, multi-column subqueries on either or both sides, IN lists, correlated membership, updates and statement rollback. The synthetic matrix checks 2,916 prepared executions with NULLs across four profiles, including subqueries inside constructors for equality, ordering and IN. | Nested subquery behavior still needs live comparison. Row-valued quantified comparisons and complete error timing parity remain open. |
+| [Grouped reports](tests/reporting.rs) | Aggregate arithmetic, CASE, prepared precision, HAVING, grouping by position, views, genuine NULL keys, subtotal masks and grand totals. An independent Rust matrix checks 292 three-level rollup executions across all profiles. | Dependency inference is disabled for rollup. Rollup retains the input in memory. |
+| [Grouping across joins](tests/join_dependencies.rs) | Key propagation through compatible equalities, inner join chains, comma joins with WHERE, LEFT and RIGHT joins, USING, NATURAL, aliases, composite and nullable keys, grouped windows and qualified HAVING expressions. An independent Rust matrix checks 840 prepared reports over all four profiles. | Inference excludes derived and lateral sources, RIGHT joins after other joins, functional and prefix indexes, and complex outer conditions. Some valid expressions can still be rejected. |
+| [Grouping predicates and statistics](tests/statistics.rs) | Fixed columns, equalities across compatible fields, composite keys completed by WHERE, nullable unique keys with NULL rejection, HAVING on omitted fields and invalid groups. Rolling variance and standard deviation use exact sums and squared sums. An independent two-pass reference checks 320 prepared queries and 17,600 result rows. | No inference through OR branches. Mixed types, complex expressions and exact warning and error parity require more checks. Statistics convert to floating point for the final division and square root. |
+| [Window analytics](tests/analytic.rs) | Windows over filtered groups, aggregate inputs and sort expressions, ordering by expressions on aliases, statistical aggregates, percent rank, cumulative distribution, NTILE, NTH_VALUE, windows in ORDER BY and inherited windows with shared frame parameters. Independent Rust calculations check 384 prepared grouped reports, 252 bucket queries and 648 numeric RANGE queries across four profiles. | Large results can exceed the supported decimal range. |
+| [RANGE frames](tests/range_frames.rs) | Exact decimal offsets, calendar months, days, hours, minutes, microseconds, leap days, signed TIME, DATETIME and TIMESTAMP at fixed offsets. Independent inclusive filters check 1,296 prepared queries across four profiles, both directions, repeated keys and NULLs. | Offset frames need one compatible order key. Named time zones and complete type validation on empty or all-NULL input remain open. |
+| [Compound intervals](tests/compound_intervals.rs) | All 11 compound units, fractional SECOND, date arithmetic in both addition orders, prepared values, month clipping, statement rollback and reuse after errors. Integer microsecond distances check 640 prepared RANGE queries across the four profiles. | Use at most six fractional digits. Warning behavior, result precision metadata and arbitrary unparenthesized quantity expressions remain unverified. |
+| [Window expressions](tests/window_expressions.rs) | Arithmetic, CASE, COALESCE, aggregates over groups, named windows in expressions and separate subqueries, shared key and frame parameters, JSON_ARRAYAGG and JSON_OBJECTAGG with empty frames, NULL values, duplicate keys and Unicode. The Rust matrix checks 1,200 prepared queries against independent frame slices across four profiles. | JSON windows rebuild each frame in memory. A growing frame can generate quadratic output. Specify a unique order for predictable duplicate keys. Extreme precision and metadata for all-NULL results require independent checks. |
+| [Numeric metadata and binary boundaries](wire/src/codec.rs) | Signed and unsigned TINYINT through BIGINT, unsigned flags, exact BIGINT strings, DECIMAL display lengths and scales. [Driver tests](compatibility-queries.test.mjs) compare prepare, text and binary results with aliases, empty and NULL inputs, unsafe JavaScript integers and range errors. | Direct single-table projections. The mysql2 checks enable supportBigNumbers and bigNumberStrings. Other clients and live MySQL metadata remain unverified. |
+| [Grouped collections](tests/collections.rs) | Multi-column COUNT DISTINCT, GROUP_CONCAT with sorting, DISTINCT, custom separators and UTF-8 truncation, JSON_ARRAYAGG and JSON_OBJECTAGG. A Rust fixture checks 244 prepared executions with independent expected results across the four profiles. | Only the first GROUP_CONCAT truncation per query is reported. JSON element order and the surviving value for duplicate keys depend on input order. |
+| [Assignments](tests/ordered_writes.rs) | INSERT SET, INSERT IGNORE, REPLACE SET, references to earlier input fields, prepared duplicate key updates and DEFAULT for constant, nullable, expression and generated fields. | Earlier references use input values. Defaults that depend on conversion, generated values or automatic ids require additional testing. |
+| [Ordered writes](tests/ordered_writes.rs) | Single-table UPDATE and DELETE, key collisions, rollback, nested limits, triggers, procedures, independent replica execution and invalid bounds. A Rust matrix checks 480 writes across four profiles against independent row selections. | Sort keys use scalar expressions. Subqueries in write ordering and MySQL scan and gap lock parity remain open. |
+| [Derived tables and joins](tests/lateral.rs) | INNER, CROSS and LEFT JOIN LATERAL, chained sources, per-parent ordering and limits, compound ON predicates and positional parameters. Ordinary RIGHT JOIN, USING, NATURAL JOIN, composite keys, qualified wildcards and unmatched rows. CTE tests cover name shadowing, explicit output labels, duplicate names and width errors. The native fixture compares 192 query executions across four profiles with independent Rust results. | Lateral sources with RIGHT JOIN, USING or NATURAL are unsupported. Empty-left wildcard labels are tested with derived aliases, ordinary USING and NATURAL joins, chained and recursive CTEs and cross-schema views. Projection, WHERE and ON references are checked on empty input. Nested scalar subqueries, additional set branches, GROUP BY, HAVING and ORDER BY still need full validation on this path. |
+| [Declared wire types](compatibility-queries.test.mjs) | Direct single-table columns, aliases and wildcards retain signed integer types through INT, DOUBLE, DECIMAL and DATE across empty, all-NULL, mixed and filtered results in text and binary queries. Signed extrema and neighboring fields test binary widths. | Expression types and full origin metadata remain open. |
+| [Joined field types](src/query/joins/wire.rs) | Schema-only projection follows direct fields through named and wildcard projections, USING, NATURAL, outer joins, lateral sources, views, derived aliases and chained CTEs. The mysql2 tests cover empty, NULL-extended and populated results in text and binary protocols. | Recursive CTEs, outer references projected from inside lateral queries and computed expression metadata are incomplete. |
+| [FLOAT assignment](tests/lateral.rs) | Single-precision rounding before filtering, rollback, boundary values around 2^24, FLOAT(24) versus FLOAT(25), text and four-byte binary decoding. | The internal decimal representation limits the exponent range. Exact arithmetic, text formatting and warning parity need further comparison. |
+| [Comparison semantics](tests/comparison_semantics.rs) | Numeric prefixes and exponents, NULL-safe equality, membership, NULLIF, CASE, three-valued predicates, short-circuit evaluation and indexed writes. Common types for numeric and text sets, FIELD, LEAST, GREATEST and STRCMP. | Conflicting collations, warning parity and extreme floating-point ranges need further comparison. |
+| [Set operations](tests/comparison_semantics.rs) | Declared numeric and text columns, decimal scales, literals, empty views, derived tables and chained CTEs. A 1,200-execution prepared matrix checks UNION, INTERSECT and EXCEPT with DISTINCT and ALL, both branch orders and NULLs. Driver checks compare prepare and execution metadata. | Parameter-only expressions still use runtime inference. Mixed temporal types, complex expressions, precision caps and full MySQL type aggregation remain unverified. |
+| [Insert id setters](tests/insert_id.rs) | Session isolation, lazy evaluation, counter updates, changed and unchanged upserts, manual rollback, reset and trigger isolation. | Extreme integer coercion and client representation of large unsigned ids need independent comparison. |
+| [Grouping and connection state](compatibility-queries.test.mjs) | Expression aggregates, grouped aliases, positional ordering, generated ids, affected counts, named locks and timed waits on native connections. | Synchronous embedded calls cannot wait for another connection to release a lock. The value after a failed statement or a mixed getter and setter expression is unverified. |
+| [Procedures](src/program/procedure.rs) | Nested labeled loops, post-test REPEAT, named conditions, handler priority and invalid declarations. | Local variables and procedure arguments remain integer-only. |
+| [Prepared transport](wire/tests/stream_parameters.rs) | Split UTF-8 text, a deferred parameter error, statement reset, close and reuse. | The connection buffer is capped at 8 MiB. Arbitrary binary values and multi-packet messages remain open. |
+| [Scalar values](scalar-matrix.mjs) | Dates, integers, Unicode and JSON against independently computed fixture values. | A live comparison requires standalone reference servers. |
+| [Concurrency](concurrency-live.mjs) and [replication](cluster-live.mjs) | Snapshot visibility, lock timeouts, repeated cancellation of sleeping text and prepared queries, rollback, pause and restart, in-process and separate Rust servers. | Replication exchanges committed images. Native binlog interoperability, persistent recovery and external MySQL channels remain open. |
+
+The local runs use synthetic data. Results from previous live comparisons below belong to earlier builds. Testing against the separate downstream suite, real MySQL releases, Prisma, other operating systems and an actual browser remains outstanding. The four profile labels select compatibility settings in the same Rust engine.
+
+## Phases 91–96
+
+These local Linux x64 checks used synthetic fixtures, Rust 1.100.1, Node 24.22.3 and mysql2 3.27.0. The native engine passed 56 tests, the wire crate passed four, and the server suite passed 121. The offline suite exercised both WASM artifacts in Node. The local workload passed 952 operations per profile and the local ORM suite passed eight scenarios per profile. The four profiles were 8.4, 9.7, 26.7 and 26.10.
+
+| Phase | New coverage |
+| --- | --- |
+| 91 | Recursive LIMIT with bound parameters, CTEs in a selected schema, named windows, bounded ROWS, first and last frame values, and LAG and LEAD offsets and defaults. |
+| 92 | Labeled LOOP with LEAVE and ITERATE, cursor fetch variants, handler declaration checks, and ordered assignments to NEW fields in row triggers. |
+| 93 | JSON_CONTAINS_PATH and JSON_OVERLAPS, escaped JSON member names, case-insensitive Greek sigma comparisons, fractional seconds, rounding and truncation. |
+| 94 | Rewriting parent table and column references during renames, composite keys across schemas, DDL replay, cascades across multiple levels, rollback, and child-row locking. |
+| 95 | Failover after a migration and savepoint rollback, rejected promotion after a log reset, explicit offline reseeding, independent receivers detecting reused GTIDs, and trigger transfer to fresh processes. |
+| 96 | [Native measurements](docs/window-performance.md) through 100,000 rows with checked running totals, counts and process memory. |
+
+See the [Rust regressions](tests/phases96.rs), [mysql2 tests](phases96.test.mjs), [WASM checks](windows.test.mjs), and [reproduction commands](#phases-8590). These tests establish local behavior for the covered cases. The earlier live comparisons below were not repeated. No Oracle server, private downstream application, Prisma engine or native binlog interoperation was tested in this run. The web module was loaded in Node. No browser runtime or additional operating system was exercised.
+
 ## Server and cluster comparisons
 
-The [local results](live-results.txt) cover 8.4.10, 9.7.4, 26.7.0 and 26.10.0. The SQL fixtures use [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). Each version passed 79 [server comparisons](server-live.mjs), 952 [prepared GTID and application comparisons](workload-live.mjs), seven [concurrency comparisons](concurrency-live.mjs) and a [two-server replication scenario](cluster-live.mjs). The server checks use a reconstruction of the reported SQL categories. The original 33 statements were unavailable. These are independent checks. No downstream private application test suite was available here.
+The [local results](live-results.txt) cover 8.4.10, 9.7.4, 26.7.0 and 26.10.0. The SQL fixtures use [sql-ddl-kit revision 4006ff6](https://github.com/Lior-Altarescu/sql-ddl-kit/tree/4006ff6). Each version passed 100 [server comparisons](server-live.mjs), 952 [prepared GTID and application comparisons](workload-live.mjs), 12 [concurrency comparisons](concurrency-live.mjs) and a [two-server replication scenario](cluster-live.mjs). The server checks use a reconstruction of the reported SQL categories. The original 33 statements were unavailable. These are independent checks. No downstream private application test suite was available here.
 
 Run [the standalone suite](#reproduce-without-docker) and, with mysql2 installed, run these additional checks on a non-root Linux test host.
 
@@ -15,7 +86,54 @@ node cluster-live.mjs /path/to/mysql-installations
 
 The replication comparison starts fresh MySQL pairs on loopback. It checks visible rows, the connected replica count and replica thread status across a pause, rollback, savepoint and restart. The separate [native tests](server-integration.test.mjs) cover account rotation, prepared access after revocation, promotion, divergence and cleanup.
 
-The Rust cluster serializes writes in one process and applies committed snapshots in order. Positions and transaction identifiers describe this local log. Once all nodes share a committed prefix, the server frees its snapshot history and retains transaction counters. Stopped, delayed and divergent nodes can still accumulate history until they catch up or are reseeded. A divergent prefix stops replication to protect local writes. The cluster has no MySQL binlog codec, disk recovery, automatic election, remote channels or cross-process replication. Performance and information schema views expose selected columns. Use this for trusted local tests with synthetic data.
+The Rust cluster serializes writes in one process and applies committed snapshots in order. Positions and transaction identifiers describe this local log. Once all nodes share a committed prefix, the server frees its snapshot history and retains transaction counters. Stopped, delayed and divergent nodes can still accumulate history until they catch up or are reseeded. A divergent prefix stops replication to protect local writes. The cluster has no MySQL binlog codec, disk recovery, automatic election or external MySQL channels. Performance and information schema views expose selected columns. Use this for trusted local tests with synthetic data.
+
+## Local rc.9 administration and topology checks
+
+The [administration integration tests](admin-integration.test.mjs) exercise negotiated batches, errors partway through a batch, persisted variables, session termination, pending queries, table locks, and topology discovery using distinct hostnames. The cluster resolves names within its own process. Standalone servers use a separate launcher registry. Neither mode changes DNS. The four standalone MySQL versions returned 1290 for an UPDATE by a SELECT-only account on a read-only instance. Each rejected RESET MASTER and accepted RESET BINARY LOGS AND GTIDS.
+
+## Phases 85–90
+
+The [mysql2 regressions](phases90.test.mjs) use synthetic data and the local Rust server on the 8.4, 9.7, 26.7 and 26.10 profiles. These checks do not start Oracle MySQL. The earlier live results above belong to the previous comparison run.
+
+| Phase | Local coverage |
+| --- | --- |
+| 85 | Prepared parameter reuse, malformed bindings, null bitmaps, duplicate column labels, stale handles and pooled resets. [Wire tests](wire/src/codec.rs) also exercise signed binary TIME and temporal lengths. |
+| 86 | One-transaction isolation, repeatable snapshots, lock timeout with a surviving transaction, and a two-writer deadlock. [Rust tests](tests/phases90.rs) include manual commit and chained transactions. |
+| 87 | View creation commits pending writes. Cached queries see added, renamed and dropped columns. The local ORM runner exercises Drizzle, Sequelize and TypeORM. |
+| 88 | A stopped replica discards pending relay state, retains its committed history, reconnects and catches up. Both a shared cluster and separately launched processes exercise this scenario. |
+| 89 | Connection reset preserves the selected schema, releases metadata locks, clears prepared handles and reloads default roles. Tests cover login failure and privilege revocation on an existing connection. |
+| 90 | Four pool workers repeatedly release connections after successful commits and after duplicate-key errors with open transactions. See the [local measurements](docs/server-performance.md). |
+
+After rebuilding the Linux x64 executable and WASM modules, run the following commands with mysql2 3.27.0 and the dependencies under `integration/node_modules` already installed.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo test --release --locked
+cargo test --release --locked --manifest-path wire/Cargo.toml
+npm test
+npm run test:server
+npm run test:workload:local
+npm run test:orm:local
+npm run bench:server
+```
+
+On Linux x64, 44 engine tests, four wire tests, 101 server tests and the offline suite passed. The [local workload](workload-live.mjs) ran 952 operations per profile. It checks error numbers, the relation between GTID subtraction and containment, and expected inventory rows after each transaction. These counts are separate from the earlier live comparisons.
+
+The local ORM command exercises eight scenarios per profile over disposable Unix sockets. It skips Prisma and external references. The full comparison runner still requires its reference servers and generated Prisma client. Replication uses committed snapshots and cooperative cancellation remains in effect. No native MySQL binlog interoperability, private application coverage or full MySQL compatibility is claimed.
+
+## Phases 79–84
+
+| Phase | Implementation and checks |
+| --- | --- |
+| 79 | Compared rollback, savepoints, replica status, GTID waits and catch-up on real MySQL pairs, one Rust cluster and two independent Rust processes. |
+| 80 | Interrupted a running join, a sleeping query and blocked DDL. Checked connection reuse and execution deadlines. |
+| 81 | Held transaction metadata locks, inspected pending DDL and verified timeout, rollback and commit behavior. |
+| 82 | Checked global and session settings, per-user connection limits and persisted values across fresh processes. |
+| 83 | Tested stable named nodes, managed pools, topology repair and fixture reset on four profiles. |
+| 84 | Repeated the standalone comparisons and tested the packaged client API. |
+
+See the [additional integration tests](phases84.test.mjs) and [transport limits](GUIDE.md#connect-independent-rust-servers). The independent process tests also cover rejected credentials and conflicting histories. The testkit implements the reported interface locally. Integration with the downstream application's own test runner remains unverified.
 
 ## Phases 73–78
 

@@ -16,12 +16,14 @@ pub(crate) enum Command {
     Remove(String, bool, bool),
 }
 #[derive(Clone)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Program {
     steps: Vec<procedure::Step>,
     modes: Vec<Mode>,
     slots: usize,
 }
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 enum Mode {
     In,
     Out,
@@ -164,7 +166,7 @@ impl Database {
                     "1359 HY000 trigger already exists",
                 )?;
                 t.bind(self.table(&t.table)?)?;
-                t.assignment(self.table(&t.table)?)?;
+                t.assignments(self.table(&t.table)?)?;
                 self.triggers.insert_mut(name, t);
             }
             Command::Remove(name, optional, true) => {
@@ -258,11 +260,13 @@ impl Database {
 }
 
 #[derive(Clone)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Trigger {
     pub table: String,
     pub event: String,
     body: Option<Box<Statement>>,
-    pub before: Option<(String, Expr)>,
+    bounds: syntax::WriteBounds,
+    pub before: Vec<(String, Expr)>,
     fields: Vec<(bool, String)>,
 }
 fn trigger_definition(name: &Token, tokens: &[Token]) -> Result<Command> {
@@ -280,33 +284,40 @@ fn trigger_definition(name: &Token, tokens: &[Token]) -> Result<Command> {
         "expected AFTER trigger FOR EACH ROW",
     )?;
     if word(timing) == "BEFORE" {
-        let [set, new, Token::Period, target, Token::Eq, expr @ ..] = tail else {
+        let [set, assignments @ ..] = tail else {
             return Err("expected SET NEW.column".into());
         };
-        require(
-            event != "DELETE" && word(set) == "SET" && word(new) == "NEW",
-            "invalid trigger assignment",
-        )?;
-        let mut tokens = expr.to_vec();
+        require(event != "DELETE" && word(set) == "SET", "invalid trigger assignment")?;
+        let mut before = vec![];
+        let mut tokens = assignments.to_vec();
         for i in 1..tokens.len() {
-            if tokens[i] == Token::Period && matches!(word(&tokens[i - 1]).as_str(), "NEW" | "OLD")
-            {
+            if tokens[i] == Token::Period && matches!(word(&tokens[i - 1]).as_str(), "NEW" | "OLD") {
                 tokens[i - 1] = Token::make_keyword(&word(&tokens[i - 1]));
             }
         }
         let mut parser = Parser::new(&MySqlDialect {}).with_tokens(tokens);
-        let e = parser.parse_expr().map_err(|e| e.to_string())?;
-        require(
-            parser.peek_token().token == Token::EOF,
-            "trailing trigger tokens",
-        )?;
+        loop {
+            require(
+                word(&parser.next_token().token) == "NEW" && parser.consume_token(&Token::Period),
+                "expected NEW.column",
+            )?;
+            let target = ident(&parser.next_token().token)?;
+            require(parser.consume_token(&Token::Eq), "expected assignment")?;
+            let expr = parser.parse_expr().map_err(|e| e.to_string())?;
+            before.push((target, expr));
+            if !parser.consume_token(&Token::Comma) {
+                break;
+            }
+        }
+        require(parser.peek_token().token == Token::EOF, "trailing trigger tokens")?;
         return Ok(Command::Trigger(
             ident(name)?,
             Trigger {
                 table: table.value.clone(),
                 event,
                 body: None,
-                before: Some((ident(target)?, e)),
+                bounds: Default::default(),
+                before,
                 fields: vec![],
             },
         ));
@@ -335,15 +346,9 @@ fn trigger_definition(name: &Token, tokens: &[Token]) -> Result<Command> {
         body.push(rest[0].clone());
         rest = &rest[1..];
     }
-    let mut stmts = Parser::new(&MySqlDialect {})
-        .with_tokens(body)
-        .parse_statements()
-        .map_err(|e| e.to_string())?;
+    let (stmt, bounds) = syntax::statement_tokens(body)?;
     require(
-        matches!(
-            stmts.as_slice(),
-            [Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)]
-        ),
+        matches!(stmt, Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)),
         "expected one trigger write",
     )?;
     Ok(Command::Trigger(
@@ -351,23 +356,24 @@ fn trigger_definition(name: &Token, tokens: &[Token]) -> Result<Command> {
         Trigger {
             table: table.value.clone(),
             event,
-            body: Some(Box::new(stmts.remove(0))),
-            before: None,
+            body: Some(Box::new(stmt)),
+            bounds,
+            before: vec![],
             fields,
         },
     ))
 }
 impl Trigger {
-    fn assignment(&self, t: &Table) -> Result<Option<(usize, Term)>> {
-        let Some((name, e)) = &self.before else {
-            return Ok(None);
-        };
-        let mut scope = t.scope("NEW");
-        let i = col(&scope, &Expr::Identifier(Ident::new(name)))?;
+    fn assignments(&self, t: &Table) -> Result<Vec<(usize, Term)>> {
+        let new = t.scope("NEW");
+        let mut scope = new.clone();
         if self.event == "UPDATE" {
             scope.extend(t.scope("OLD"));
         }
-        Ok(Some((i, Term::bind(e, &scope, &mut [].iter())?)))
+        self.before.iter().map(|(name, e)| {
+            let i = col(&new, &Expr::Identifier(Ident::new(name)))?;
+            Ok((i, Term::bind(e, &scope, &mut [].iter())?))
+        }).collect()
     }
 
     fn bind(&self, t: &Table) -> Result<Vec<(bool, usize)>> {
@@ -410,6 +416,10 @@ impl Database {
             .any(|(_, tr)| tr.table == n && tr.event == event)
         {
             let result = self.edit(n.clone(), |t| f(t, &mut ids, &[], &mut d))?;
+            if let Some(id) = d.generated_id {
+                self.last_insert_id = id as u64;
+                self.assigned_id.set(None);
+            }
             self.warnings = d.messages;
             if self.shared.is_some() {
                 self.touched
@@ -424,9 +434,7 @@ impl Database {
             .iter()
             .filter(|(_, t)| t.table == n && t.event == event)
         {
-            if let Some(a) = tr.assignment(&old)? {
-                before.push(a)
-            }
+            before.extend(tr.assignments(&old)?);
         }
         let result = self.edit(n.clone(), |t| f(t, &mut ids, &before, &mut d))?;
         self.warnings = d.messages;
@@ -435,6 +443,12 @@ impl Database {
         }
         let new = self.table(&n)?.clone();
         let triggers = self.triggers.clone();
+        let insert_id = if let Some(id) = d.generated_id {
+            self.assigned_id.set(None);
+            id as u64
+        } else {
+            self.last_insert_id
+        };
         self.firing.insert_mut(n.clone());
         for (_, trigger) in triggers
             .iter()
@@ -454,11 +468,13 @@ impl Database {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let previous = self.selected.replace(schema::parts(&n).0.to_owned());
-                let fired = self.statement((*body.clone(), Default::default()), &values, false);
+                let options = syntax::Options { bounds: trigger.bounds.clone(), ..Default::default() };
+                let fired = self.statement((*body.clone(), options), &values, false);
                 self.selected = previous;
                 fired?;
             }
         }
+        self.last_insert_id = insert_id;
         self.firing.remove_mut(&n);
         Ok(result)
     }

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { resolve } from "node:path";
 import { MyLiteDBServer } from "mylitedb/server";
-const { default: mysql } = await import(resolve(process.argv[3]));
+const local = process.argv[2] === "--local";
+const { default: mysql } = await import(local ? "mysql2/promise" : resolve(process.argv[3]));
 async function run(options) {
   const a = await mysql.createConnection(options),
     b = await mysql.createConnection(options);
@@ -53,6 +54,38 @@ async function run(options) {
     await b.commit();
     await a.rollback();
     await view();
+    await b.query("SET SESSION lock_wait_timeout=1");
+    await a.beginTransaction();
+    await a.query("SELECT * FROM inventory");
+    await assert.rejects(
+      b.query("ALTER TABLE inventory ADD COLUMN memo VARCHAR(16)"),
+      (e) => {
+        out.push([e.errno, e.sqlState]);
+        return e.errno === 1205;
+      },
+    );
+    await a.rollback();
+    await b.query("ALTER TABLE inventory ADD COLUMN memo VARCHAR(16)");
+    out.push((await a.query("SELECT id,memo FROM inventory ORDER BY id"))[0]);
+    const [[{ id }]] = await b.query("SELECT CONNECTION_ID() AS id");
+    const sleeping = b.query("SELECT SLEEP(3) AS interrupted");
+    await sleep(100);
+    await a.query("KILL QUERY " + id);
+    out.push((await sleeping)[0][0].interrupted);
+    await a.beginTransaction();
+    await a.query("SELECT * FROM inventory");
+    const blocked = assert.rejects(
+      b.query("ALTER TABLE inventory ADD COLUMN cancelled INT"),
+      (e) => {
+        out.push([e.errno, e.sqlState]);
+        return e.errno === 1317;
+      },
+    );
+    await sleep(100);
+    await a.query("KILL QUERY " + id);
+    await blocked;
+    await a.rollback();
+    out.push((await b.query("SELECT COUNT(*) AS n FROM inventory"))[0][0].n);
     return out;
   } finally {
     await Promise.allSettled([a.rollback(), b.rollback()]);
@@ -67,6 +100,20 @@ await Promise.all(
       executable: process.argv[4],
     });
     try {
+      if (local) {
+        // The first read takes its snapshot after the committed update. A locking
+        // read sees the committed update, and a timed out statement leaves
+        // the preceding write in the transaction intact.
+        const actual = await run(server.connectionOptions);
+        assert.deepEqual(actual, [
+          [5, 2], [7, 2], 3, [7, 2], [7, 3],
+          [1205, "HY000"], [7, 9], [1205, "HY000"],
+          [{ id: 1, memo: null }, { id: 2, memo: null }],
+          1, [1317, "70100"], 2,
+        ]);
+        console.log(server.version ?? release, actual.length, "local concurrency checks passed");
+        return;
+      }
       const [actual, expected] = await Promise.all([
         run(server.connectionOptions),
         run({

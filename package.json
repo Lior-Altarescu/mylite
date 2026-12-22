@@ -1,6 +1,6 @@
 {
   "name": "mylitedb",
-  "version": "0.1.0-rc.8",
+  "version": "0.1.0-rc.9",
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",
   "exports": {
@@ -29,7 +29,13 @@
     "test": "node verify.mjs",
     "test:replication": "node cluster-live.mjs",
     "bench:server": "node server-bench.mjs",
-    "test:server": "node --test server-integration.test.mjs",
+    "test:server": "node --test server-integration.test.mjs admin-integration.test.mjs phases84.test.mjs phases90.test.mjs phases96.test.mjs compatibility-queries.test.mjs",
+    "test:local": "npm test && npm run test:scalar:local && npm run test:server && npm run test:concurrency:local && npm run test:workload:local && npm run test:cluster:local && npm run test:orm:local",
+    "test:concurrency:local": "node concurrency-live.mjs --local",
+    "test:cluster:local": "node cluster-live.mjs --local",
+    "test:scalar:local": "node scalar-matrix.mjs --local",
+    "test:workload:local": "node workload-live.mjs --local",
+    "test:orm:local": "node integration/orm.mjs --local integration bin/mylite-wire",
     "bench": "node bench.mjs"
   },
   "files": [

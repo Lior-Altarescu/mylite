@@ -1,10 +1,12 @@
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import assert from "node:assert/strict";
+const local = process.argv[2] === "--local";
 const load = createRequire(resolve(process.argv[3], "package.json"));
 const mysql = load("mysql2/promise");
 const { DataSource, EntitySchema } = load("typeorm");
@@ -12,8 +14,8 @@ const { Sequelize, DataTypes } = load("sequelize");
 const { drizzle } = load("drizzle-orm/mysql2");
 const { mysqlTable, int, varchar } = load("drizzle-orm/mysql-core");
 const { eq } = load("drizzle-orm");
-const { PrismaClient } = load("@prisma/client");
-const prismaDDL = execFileSync(
+const { PrismaClient } = local ? {} : load("@prisma/client");
+const prismaDDL = local ? null : execFileSync(
   process.execPath,
   [
     resolve(process.argv[3], "node_modules/prisma/build/index.js"),
@@ -121,7 +123,7 @@ async function run(socketPath) {
       await db.close();
     }
   });
-  await check("prisma", async () => {
+  if (!local) await check("prisma", async () => {
     const p = new PrismaClient({
       log: process.env.TRACE_SQL ? ["query"] : [],
       datasourceUrl: "mysql://root@localhost/ddl_test?socket=" + socketPath,
@@ -340,6 +342,10 @@ async function run(socketPath) {
     if (sync.isInitialized) await sync.destroy();
     await c.query("DROP TABLE IF EXISTS widgets");
   }
+  if (local) {
+    await c.end();
+    return out;
+  }
   const prisma = new PrismaClient({
     datasourceUrl: "mysql://root@localhost/ddl_test?socket=" + socketPath,
   });
@@ -394,7 +400,7 @@ async function run(socketPath) {
   return out;
 }
 for (const v of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
-  const dir = await mkdtemp("/tmp/ml-");
+  const dir = await mkdtemp(resolve(tmpdir(), "ml-"));
   const child = spawn(
     resolve(process.argv[4]),
     [dir + "/db", v.slice(0, v.lastIndexOf("."))],
@@ -403,6 +409,12 @@ for (const v of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
   const done = once(child, "exit");
   try {
     const path = (await once(child.stdout, "data"))[0].toString().trim();
+    if (local) {
+      const checks = await run(path);
+      console.log(v, "local Rust server", checks);
+      assert.equal(checks.length, 8);
+      continue;
+    }
     const ref = await run(process.argv[2] + "/" + v + ".s");
     const mine = await run(path);
     console.log(v, ref, mine);

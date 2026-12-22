@@ -13,6 +13,8 @@ export interface ServerOptions {
   user?: string;
   password?: string;
   port?: number;
+  name?: string;
+  settingsFile?: string;
   initSql?: string;
   initFile?: string | URL;
   executable?: string;
@@ -26,6 +28,9 @@ export class MyLiteDBServer {
   partition(): Promise<void>;
   heal(): Promise<void>;
   getHost(): string;
+  getContainerName(): string;
+  pause(): Promise<void>;
+  resume(): Promise<void>;
   getPort(): number;
   getMappedPort(port: number): number;
   getDatabase(): string;

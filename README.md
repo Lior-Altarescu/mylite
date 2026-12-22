@@ -13,7 +13,7 @@ mylitedb is a Rust database for automated tests. The same engine runs inside Nod
 
 [Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [TCP and replication](#tcp-and-replication) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylitedb/releases)
 
-> **Release candidate 0.1.0-rc.8.** mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
+> **Published release candidate 0.1.0-rc.8.** mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
 
 **Breaking change in rc.6** · Update Node.js imports and constructor calls to `MyLiteDB`. In browsers, use `initMyLiteDB`. The previous export names have been removed.
 
@@ -260,6 +260,27 @@ await withCluster(async (cluster) => {
 }, { version: "8.4", replicas: 2 });
 ```
 
+### Identify replication nodes by name
+
+**Local rc.9 build.** Install the test archive with `npm install -D ./mylitedb-0.1.0-rc.9.tgz mysql2`. The published rc.8 package predates named nodes.
+
+```js
+import { withCluster } from "mylitedb/testing";
+
+await withCluster(async (cluster) => {
+  const [master, coMaster, replica] = cluster.nodes;
+  console.log(cluster.nodes.map(n => n.getContainerName()));
+  // ["mysql-master", "mysql-co-master", "mysql-replica"]
+
+  const [status] = await replica.query("SHOW REPLICA STATUS");
+  const source = cluster.resolveSource(status.Source_Host, status.Source_Port);
+  console.log(source === master); // true
+  console.log(await coMaster.query("SELECT @@hostname AS host"));
+}, { replicas: 2, coPrimary: true });
+```
+
+The co-primary occupies the first replica slot. Additional replicas are named `mysql-replica-2`, `mysql-replica-3` and so on. Each name stays with the same node after promotion. Use the returned node's `connectionOptions` for TCP clients. See [custom aliases and manual configuration](GUIDE.md#named-clusters).
+
 ### Test a primary failure
 
 Keep a replica behind, verify that promotion fails, then recover and switch writers. You can run this in a Jest or Vitest test with the imports from the previous example.
@@ -286,6 +307,12 @@ await withCluster(async (cluster) => {
 `partition()` interrupts replication traffic while leaving SQL connections available for assertions. `crash()` closes the node's client connections and discards open transactions. Both nodes live in one process, which retains committed data for restart.
 
 The helpers stop the native process even when the callback throws. For suite hooks, use the [server and cluster API](GUIDE.md#tcp-test-servers). Replication uses an in-memory log of committed snapshots. Real MySQL remains necessary for binary log interoperability, crash recovery and network partitions.
+
+### Reset a fixture or connect independent servers
+
+The local rc.9 [cluster testkit](GUIDE.md#reuse-a-cluster-across-tests) provides `mysql-master`, `mysql-co-master` and `mysql-replica`. Call `resetReplications()` to restore links or `reset()` to discard writes and restore your fixture on the same ports.
+
+You can also [connect independently started servers](GUIDE.md#connect-independent-rust-servers) with `CHANGE REPLICATION SOURCE TO`. The same Node launcher registers both Rust processes. They exchange committed snapshots over loopback. Use synthetic data on a trusted machine.
 
 ## Performance
 
@@ -316,14 +343,18 @@ Readiness includes launch, connection and a successful query on every node. RSS 
 
 ## Compatibility
 
+[Phases 91–96](COMPATIBILITY.md#phases-9196) cover recursive queries and moving windows, stored programs, JSON paths, fractional time, cascading migrations and replication recovery. The [Rust window benchmark](examples/window_bench.rs) verifies every output row.
+
+[Phases 85–90](COMPATIBILITY.md#phases-8590) add local tests for mysql2 connection reuse, transaction isolation, migrations, replication recovery and permissions. Run `npm run test:workload:local` with mysql2 installed. Run `npm run test:orm:local` with the integration dependencies installed. The live comparison table below records the earlier standalone run.
+
 The [differential suite](standalone.sh) runs statements against mylitedb and fresh standalone MySQL installations over private Unix sockets. It checks rows, affected counts, selected error numbers and SQLSTATE values. The same cases run on each server.
 
 | Local comparison | MySQL 8.4.10 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
 | --- | ---: | ---: | ---: | ---: |
 | DDL and SQL comparisons | 399/399 | 399/399 | 399/399 | 399/399 |
-| Account, global and catalog checks | 79/79 | 79/79 | 79/79 | 79/79 |
+| Account, global and catalog checks | 100/100 | 100/100 | 100/100 | 100/100 |
 | [Prepared GTID and application checks](workload-live.mjs) | 952/952 | 952/952 | 952/952 | 952/952 |
-| Concurrent reads, writes and lock waits | 7/7 | 7/7 | 7/7 | 7/7 |
+| Concurrent reads, writes and lock waits | 12/12 | 12/12 | 12/12 | 12/12 |
 | mysql2 protocol and session checks | 51/51 | 51/51 | 51/51 | 51/51 |
 | Scalar values | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 |
 

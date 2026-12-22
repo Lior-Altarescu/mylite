@@ -10,6 +10,8 @@ pub(super) fn accepts(n: &str, k: usize) -> bool {
         "JSON_MERGE_PATCH" | "JSON_EXTRACT" | "JSON_REMOVE" => k >= 2,
         "JSON_ARRAY_APPEND" | "JSON_SET" | "JSON_INSERT" | "JSON_REPLACE" => k >= 3 && k % 2 == 1,
         "JSON_CONTAINS" => k == 2 || k == 3,
+        "JSON_CONTAINS_PATH" => k >= 3,
+        "JSON_OVERLAPS" => k == 2,
         _ => false,
     }
 }
@@ -28,6 +30,42 @@ fn item(c: &Cell) -> Value {
         _ => c.json(),
     }
 }
+// A window frame and an ordinary group have the same JSON aggregation
+// rules. SQL NULL values are JSON null, but an empty input is SQL NULL.
+#[derive(Default)]
+pub(super) struct JsonGroup {
+    array: Vec<Value>,
+    object: serde_json::Map<String, Value>,
+}
+
+impl JsonGroup {
+    pub fn push(&mut self, key: Option<&Cell>, value: &Cell) -> Result<()> {
+        let value = match value {
+            Sum(_) | Wide(_) | Average(_) | Unsigned(_) => {
+                serde_json::from_str(&functions::string(value)).map_err(|_| "invalid JSON number")?
+            }
+            _ => item(value),
+        };
+        if let Some(key) = key {
+            require(*key != Null, "3158 22032 JSON documents may not contain NULL member names")?;
+            self.object.insert(functions::string(key), value);
+        } else {
+            self.array.push(value);
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Cell {
+        if !self.object.is_empty() {
+            doc(Value::Object(self.object))
+        } else if !self.array.is_empty() {
+            doc(Value::Array(self.array))
+        } else {
+            Null
+        }
+    }
+}
+
 enum Step {
     AnyIndex,
     AnyKey,
@@ -52,15 +90,17 @@ fn path(c: &Cell) -> Result<Vec<Step>> {
             continue;
         }
         if let Some(rest) = p.strip_prefix('.') {
-            let (key, next) = if let Some(s) = rest.strip_prefix('"') {
-                let (k, n) = s.split_once('"').ok_or(PATH)?;
-                (k, n)
+            if rest.starts_with('"') {
+                let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+                let key = strings.next().ok_or(PATH)?.map_err(|_| PATH)?;
+                steps.push(Step::Key(key));
+                p = &rest[strings.byte_offset()..];
             } else {
-                rest.split_at(rest.find(['.', '[']).unwrap_or(rest.len()))
-            };
-            require(!key.is_empty() && !key.contains('*'), PATH)?;
-            steps.push(Step::Key(key.to_string()));
-            p = next;
+                let (key, next) = rest.split_at(rest.find(['.', '[']).unwrap_or(rest.len()));
+                require(!key.is_empty() && !key.contains('*'), PATH)?;
+                steps.push(Step::Key(key.to_string()));
+                p = next;
+            }
         } else if let Some(rest) = p.strip_prefix('[') {
             let (i, next) = rest.split_once(']').ok_or(PATH)?;
             steps.push(Step::Index(i.parse().map_err(|_| PATH)?));
@@ -204,6 +244,37 @@ pub(super) fn eval(name: &str, a: &[Cell]) -> Result<Cell> {
     }
     if a.contains(&Null) {
         return Ok(Null);
+    }
+    if name == "JSON_CONTAINS_PATH" {
+        let Text(mode) = a[1].raw() else {
+            return Err("3149 42000 Expected one or all".into());
+        };
+        let all = match mode.to_ascii_lowercase().as_str() {
+            "one" => false,
+            "all" => true,
+            _ => return Err("3149 42000 Expected one or all".into()),
+        };
+        for arg in &a[2..] {
+            let exists = !extract(&v, &path(arg)?).is_empty();
+            if exists != all {
+                return Ok(Num(exists as i64));
+            }
+        }
+        return Ok(Num(all as i64));
+    }
+    if name == "JSON_OVERLAPS" {
+        let other = parse(&a[1])?;
+        let shared = match (&v, &other) {
+            (Value::Array(left), Value::Array(right)) => {
+                left.iter().any(|x| right.contains(x))
+            }
+            (Value::Array(items), scalar) | (scalar, Value::Array(items)) => items.contains(scalar),
+            (Value::Object(left), Value::Object(right)) => {
+                left.iter().any(|(k, x)| right.get(k) == Some(x))
+            }
+            _ => v == other,
+        };
+        return Ok(Num(shared as i64));
     }
     if name == "JSON_EXTRACT" {
         let mut out = vec![];

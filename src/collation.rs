@@ -6,6 +6,9 @@ pub(super) const DEFAULT: &str = "utf8mb4_0900_ai_ci";
 thread_local! {
     static CONNECTION:std::cell::Cell<&'static str>=const {std::cell::Cell::new(DEFAULT)};
 }
+pub(super) fn connection() -> &'static str {
+    CONNECTION.get()
+}
 pub(super) fn begin_statement(mode: Option<&'static str>) {
     CONNECTION.set(mode.unwrap_or(DEFAULT));
 }
@@ -25,6 +28,7 @@ pub(super) fn resolve(name: &str) -> Result<&'static str> {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Label {
     pub raw: String,
     pub collation: String,
@@ -80,7 +84,8 @@ fn fold(s: &str, mode: &str, pad: bool) -> String {
         s.to_lowercase()
     };
     if mode.contains("_as_") {
-        lower.nfc().collect()
+        // Greek final sigma has the same case-insensitive weight as sigma.
+        lower.replace('ς', "σ").nfc().collect()
     } else {
         let base = lower
             .nfd()

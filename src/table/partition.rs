@@ -85,6 +85,7 @@ fn literal(v: &Cell) -> String {
         _ => "NULL".into(),
     }
 }
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 enum Bound {
     Hash,
     Less(Row),
@@ -113,11 +114,13 @@ impl Bound {
         }
     }
 }
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 struct Part {
     name: String,
     bound: Bound,
     subs: Vec<String>,
 }
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Scheme {
     fields: Vec<usize>,
     method: String,

@@ -1,17 +1,30 @@
+mod joins;
+mod aggregate;
+mod group;
+mod analytic;
+pub(crate) use analytic::{statistic, Moments};
 use super::*;
 use std::collections::BTreeMap;
 use Cell::*;
+
+fn is_aggregate(name: &str) -> bool {
+    statistic(name) || matches!(name, "COUNT" | "MIN" | "MAX" | "SUM" | "AVG"
+        | "GROUP_CONCAT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG")
+}
 
 enum Output {
     Constant(Cell),
     Scalar(Term),
     Routine(Term, Vec<Term>),
-    Window(String, Option<usize>, Box<WindowSpec>),
+    Window(Box<analytic::Window>),
     Field(usize),
-    Aggregate(String, Option<usize>, bool),
+    Collection(Box<aggregate::Collection>),
+    Aggregate(String, Option<Term>, bool),
+    Formula(Term, Vec<Output>),
+    Grouping(Vec<Expr>, Vec<usize>),
 }
 impl Output {
-    fn parse(e: &Expr, s: &Scope, db: &Database, params: &mut Args) -> Result<Self> {
+    fn direct(e: &Expr, s: &Scope, db: &Database, params: &mut Args) -> Result<Self> {
         if let Some(name) = prepared::user_name(e) {
             return Ok(Self::Constant(db.cache.user_value(&name)?));
         }
@@ -19,7 +32,15 @@ impl Output {
             return Ok(Self::Constant(t?.eval(&[])?));
         }
         if matches!(e, Expr::Value(_)) {
-            return Ok(Self::Constant(Term::bind(e, &vec![], params)?.eval(&[])?));
+            let cell = db.subterm(e, s, params)?.eval(&[])?;
+            // A projected binary DOUBLE parameter is numeric. Literal DECIMAL
+            // values and the embedded API retain their exact string format.
+            return Ok(Self::Constant(match cell {
+                Fixed(n) if db.wire_columns && matches!(e, Expr::Value(Literal::Placeholder(p)) if p == "?") => {
+                    Real(n)
+                }
+                other => other,
+            }));
         }
         if matches!(e,Expr::Identifier(i) if i.quote_style.is_none()&&i.value.eq_ignore_ascii_case("@@version"))
         {
@@ -43,7 +64,11 @@ impl Output {
         }
         let Expr::Function(f) = e else {
             return if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                Ok(Self::Field(col(s, e)?))
+                match db.query_column(s, e)? {
+                    Term::Field(i) => Ok(Self::Field(i)),
+                    Term::Const(c) => Ok(Self::Constant(c)),
+                    _ => unreachable!("column binding"),
+                }
             } else {
                 Ok(Self::Scalar(db.subterm(e, s, params)?))
             };
@@ -75,6 +100,9 @@ impl Output {
                 "USER" | "CURRENT_USER" | "SESSION_USER" => {
                     return Ok(Self::Constant(Text(db.server.identity())))
                 }
+                "RELEASE_ALL_LOCKS" => return Ok(Self::Constant(
+                    db.advisory.get_or_init(session::Advisory::default).release_all(),
+                )),
                 "CONNECTION_ID" => return Ok(Self::Constant(Num(db.session_id as i64))),
                 _ => {}
             }
@@ -82,6 +110,7 @@ impl Output {
         if matches!(
             name.as_str(),
             "GTID_SUBSET"
+                | "SLEEP"
                 | "WAIT_FOR_EXECUTED_GTID_SET"
                 | "GTID_SUBTRACT"
                 | "GET_LOCK"
@@ -109,6 +138,25 @@ impl Output {
                     Term::bind(e, s, params)?.eval(&[])
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if name == "SLEEP" {
+                let [v] = values.as_slice() else {
+                    return Err("1582 42000 SLEEP requires a duration".into());
+                };
+                let n = v.json();
+                let seconds = n
+                    .as_f64()
+                    .or_else(|| n.as_str()?.parse().ok())
+                    .filter(|n| n.is_finite() && *n >= 0.)
+                    .ok_or("1210 HY000 Incorrect arguments to sleep")?;
+                if db.sleep_interrupted {
+                    return Ok(Self::Constant(Num(1)));
+                }
+                if db.wait_elapsed.unwrap_or_default().as_secs_f64() < seconds {
+                    require(db.wire_columns, "SLEEP requires a native wire connection")?;
+                    return Err("Internal timer pending".into());
+                }
+                return Ok(Self::Constant(Num(0)));
+            }
             if name == "WAIT_FOR_EXECUTED_GTID_SET" {
                 return Ok(Self::Constant(db.wait_gtid(&values)?));
             }
@@ -117,7 +165,7 @@ impl Output {
             }
             return Ok(Self::Constant(
                 db.advisory.get_or_init(session::Advisory::default).apply(
-                    db.session_id,
+                    db,
                     &name,
                     &values,
                 )?,
@@ -147,38 +195,27 @@ impl Output {
             return Ok(Self::Routine(t.clone(), bound));
         }
         if let Some(WindowType::WindowSpec(w)) = &f.over {
-            let FunctionArguments::List(a) = &f.args else {
-                return Err("expected arguments".into());
-            };
-            require(
-                a.duplicate_treatment.is_none(),
-                "unsupported window DISTINCT",
-            )?;
-            let field = match a.args.as_slice() {
-                [] if matches!(name.as_str(), "ROW_NUMBER" | "RANK" | "DENSE_RANK") => None,
-                [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] if name == "COUNT" => None,
-                [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))]
-                    if matches!(
-                        name.as_str(),
-                        "LAG" | "LEAD" | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
-                    ) =>
-                {
-                    Some(col(s, e)?)
-                }
-                _ => return Err("unsupported window function".into()),
-            };
-            return Ok(Self::Window(name, field, Box::new(w.clone())));
+            return Ok(Self::Window(Box::new(analytic::Window::bind(name, f, w, s, db, params)?)));
         }
-        if !matches!(name.as_str(), "COUNT" | "MIN" | "MAX" | "SUM" | "AVG") {
+        if name == "GROUPING" {
+            let FunctionArguments::List(args) = &f.args else { return Err("invalid GROUPING".into()) };
+            require((1..=63).contains(&args.args.len()) && args.duplicate_treatment.is_none()
+                && args.clauses.is_empty(), "1582 42000 Invalid GROUPING arguments")?;
+            let inputs = args.args.iter().map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Ok(e.clone()),
+                _ => Err("1064 42000 Invalid GROUPING argument".to_string()),
+            }).collect::<Result<_>>()?;
+            return Ok(Self::Grouping(inputs, vec![]));
+        }
+        if !is_aggregate(&name) {
             require(
                 f.over.is_none() && f.filter.is_none(),
                 "unsupported scalar options",
             )?;
-            return Ok(Self::Scalar(Term::bind(e, s, params)?));
+            return Ok(Self::Scalar(db.subterm(e, s, params)?));
         }
         require(
-            matches!(name.as_str(), "COUNT" | "MIN" | "MAX" | "SUM" | "AVG")
-                && f.over.is_none()
+            f.over.is_none()
                 && f.filter.is_none()
                 && f.within_group.is_empty()
                 && f.parameters == FunctionArguments::None,
@@ -187,17 +224,22 @@ impl Output {
         let FunctionArguments::List(args) = &f.args else {
             return Err("expected function arguments".into());
         };
+        if matches!(name.as_str(), "GROUP_CONCAT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG")
+            || (name == "COUNT" && args.args.len() > 1)
+        {
+            return Ok(Self::Collection(Box::new(aggregate::Collection::bind(name, args, db, s, params)?)));
+        }
         require(args.clauses.is_empty(), "unsupported aggregate options")?;
         let field = match args.args.as_slice() {
             [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] if name == "COUNT" => None,
-            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => Some(col(s, e)?),
+            [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => Some(db.subterm(e, s, params)?),
             _ => return Err("expected one column or COUNT(*)".into()),
         };
         let distinct = args.duplicate_treatment == Some(DuplicateTreatment::Distinct);
         require(!distinct || field.is_some(), "invalid DISTINCT wildcard")?;
         Ok(Self::Aggregate(name, field, distinct))
     }
-    fn compute(&self, rows: &[Row]) -> Result<Cell> {
+    fn compute(&self, rows: &[Row], base: &[Cell], keep: usize) -> Result<Cell> {
         let (name, i) = match self {
             Self::Window(..) => return Ok(Null),
             Self::Routine(t, args) => {
@@ -212,99 +254,114 @@ impl Output {
                     value.integer(i32::MIN as i128, i32::MAX as i128)
                 };
             }
-            Self::Scalar(t) => return t.eval(&rows[0]),
-            Self::Constant(v) => return Ok(v.clone()),
-            Self::Field(i) => return Ok(rows[0][*i].clone()),
-            Self::Aggregate(_, None, _) => return Ok(Num(rows.len() as i64)),
-            Self::Aggregate(name, Some(i), true) => {
-                let mut seen = std::collections::BTreeSet::new();
-                let unique = rows
-                    .iter()
-                    .filter(|row| seen.insert(row[*i].clone()))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                return Self::Aggregate(name.clone(), Some(*i), false).compute(&unique);
+            Self::Grouping(_, indices) => {
+                return Ok(Num(indices.iter().fold(0, |mask, &i| mask * 2 + i64::from(i >= keep))));
             }
-            Self::Aggregate(name, Some(i), false) => (name.as_str(), *i),
+            Self::Formula(term, parts) => {
+                let mut input = base.to_vec();
+                for part in parts {
+                    let value = part.compute(rows, base, keep)?;
+                    input.push(match value {
+                        Sum(_) | Average(_) => Wide(value.big()?),
+                        _ => value,
+                    });
+                }
+                return term.eval(&input);
+            }
+            Self::Scalar(t) => return t.eval(base),
+            Self::Constant(v) => return Ok(v.clone()),
+            Self::Field(i) => return Ok(base[*i].clone()),
+            Self::Collection(group) => return group.compute(rows),
+            Self::Aggregate(_, None, _) => return Ok(Num(rows.len() as i64)),
+            Self::Aggregate(name, Some(Term::Field(i)), false) => (name.as_str(), *i),
+            Self::Aggregate(name, Some(term), distinct) => {
+                let mut values = rows.iter().map(|r| term.eval(r)).collect::<Result<Vec<_>>>()?;
+                if *distinct {
+                    let mut seen = std::collections::BTreeSet::new();
+                    values.retain(|v| seen.insert(v.clone()));
+                }
+                return aggregate_cells(name, values.iter());
+            }
         };
-        let values = rows.iter().map(|r| &r[i]).filter(|v| **v != Null);
-        match name {
-            "COUNT" => Ok(Num(values.count() as i64)),
-            "MIN" => Ok(values.min().cloned().unwrap_or(Null)),
-            "MAX" => Ok(values.max().cloned().unwrap_or(Null)),
-            _ => {
-                if values
-                    .clone()
-                    .any(|v| matches!(v, Wide(_) | Unsigned(_) | Real(_)))
-                {
-                    let mut sum = bigdecimal::BigDecimal::from(0);
-                    let mut count = 0;
-                    let mut real = false;
-                    for v in values {
-                        sum += v.big()?;
-                        count += 1;
-                        real |= matches!(v, Real(_));
-                    }
-                    if name == "AVG" {
-                        let digits = sum.fractional_digit_count() + 4;
-                        sum = (sum / bigdecimal::BigDecimal::from(count))
-                            .with_scale_round(digits, bigdecimal::RoundingMode::HalfUp);
-                    }
-                    return if real {
-                        Ok(Real(sum.to_string().parse().map_err(|_| "float overflow")?))
-                    } else {
-                        Ok(Wide(sum))
-                    };
-                }
-                if let Some(Fixed(first)) = values.clone().next() {
-                    use rust_decimal::{Decimal, RoundingStrategy};
-                    let mut sum = Decimal::ZERO;
-                    let mut count = 0u64;
-                    for v in values {
-                        let Fixed(value) = v else {
-                            return Err("inconsistent decimal type".into());
-                        };
-                        sum = sum.checked_add(*value).ok_or("decimal overflow")?;
-                        count += 1;
-                    }
-                    let scale = if name == "AVG" {
-                        (first.scale() + 4).min(28)
-                    } else {
-                        first.scale()
-                    };
-                    if name == "AVG" {
-                        sum = sum
-                            .checked_div(Decimal::from(count))
-                            .ok_or("decimal overflow")?
-                            .round_dp_with_strategy(scale, RoundingStrategy::MidpointAwayFromZero);
-                    }
-                    sum.rescale(scale);
-                    return Ok(Fixed(sum));
-                }
-                let (mut sum, mut count) = (0i128, 0i128);
+        aggregate_cells(name, rows.iter().map(|r| &r[i]))
+    }
+}
+
+pub(super) fn aggregate_cells<'a>(
+    name: &str,
+    cells: impl Iterator<Item = &'a Cell> + Clone,
+) -> Result<Cell> {
+    let values = cells.filter(|v| **v != Null);
+    match name {
+        n if statistic(n) => analytic::variance(n, values),
+        "COUNT" => Ok(Num(values.count() as i64)),
+        "MIN" => Ok(values.min().cloned().unwrap_or(Null)),
+        "MAX" => Ok(values.max().cloned().unwrap_or(Null)),
+        _ => {
+            if values
+                .clone()
+                .any(|v| matches!(v, Wide(_) | Unsigned(_) | Real(_) | Sum(_) | Average(_)))
+            {
+                let mut sum = bigdecimal::BigDecimal::from(0);
+                let mut count = 0;
+                let mut real = false;
                 for v in values {
-                    let Num(n) = v else {
-                        return Err("SUM and AVG need integers".into());
+                    sum += v.big()?;
+                    count += 1;
+                    real |= matches!(v, Real(_));
+                }
+                if name == "AVG" {
+                    let digits = sum.fractional_digit_count() + 4;
+                    sum = (sum / bigdecimal::BigDecimal::from(count))
+                        .with_scale_round(digits, bigdecimal::RoundingMode::HalfUp);
+                }
+                return if real {
+                    Ok(Real(sum.to_string().parse().map_err(|_| "float overflow")?))
+                } else {
+                    Ok(Wide(sum))
+                };
+            }
+            if let Some(Fixed(first)) = values.clone().next() {
+                use rust_decimal::{Decimal, RoundingStrategy};
+                let mut sum = Decimal::ZERO;
+                let mut count = 0u64;
+                for v in values {
+                    let Fixed(value) = v else {
+                        return Err("inconsistent decimal type".into());
                     };
-                    sum += *n as i128;
+                    sum = sum.checked_add(*value).ok_or("decimal overflow")?;
                     count += 1;
                 }
-                if count == 0 {
-                    return Ok(Null);
+                let scale = if name == "AVG" {
+                    (first.scale() + 4).min(28)
+                } else {
+                    first.scale()
+                };
+                if name == "AVG" {
+                    sum = sum
+                        .checked_div(Decimal::from(count))
+                        .ok_or("decimal overflow")?
+                        .round_dp_with_strategy(scale, RoundingStrategy::MidpointAwayFromZero);
                 }
-                // MySQL returns DECIMAL for SUM/AVG over integer inputs.
-                if name == "SUM" {
-                    return Ok(Sum(sum));
-                }
-                let scaled = (sum.abs() * 10000 + count / 2) / count;
-                Ok(Average(scaled * sum.signum()))
+                sum.rescale(scale);
+                return Ok(Fixed(sum));
             }
+            let (mut sum, mut count) = (0i128, 0i128);
+            for v in values {
+                let Num(n) = v else {
+                    return Err("SUM and AVG need integers".into());
+                };
+                sum += *n as i128;
+                count += 1;
+            }
+            Ok(integer_total(name, sum, count))
         }
     }
 }
 
 fn projection(
     hidden: &[bool],
+    star: &[usize],
     items: &[SelectItem],
     scope: &Scope,
     db: &Database,
@@ -322,7 +379,13 @@ fn projection(
                     None
                 };
                 let before = out.len();
-                for (i, (t, n)) in scope.iter().enumerate() {
+                // USING emits shared keys once in a bare wildcard. A qualified
+                // wildcard still expands the original physical table in order.
+                let indices = if owner.is_some() { 0..scope.len() } else { 0..star.len() };
+                for pos in indices {
+                    let i = if owner.is_some() { pos } else { star[pos] };
+                    let (t, n) = &scope[i];
+                    let t = t.trim_start_matches('\0');
                     if !hidden[i]
                         && owner.is_none_or(|o| match o.0.as_slice() {
                             [name] => schema::parts(t).1 == name.value,
@@ -350,6 +413,7 @@ fn projection(
     }
     require(
         arrays
+            || db.wire_columns
             || out
                 .iter()
                 .map(|x| &x.0)
@@ -370,25 +434,54 @@ fn join(
     outer: bool,
     width: usize,
 ) -> Result<Vec<Row>> {
+    // Exact key probes are valid only when both sides use the same storage
+    // representation. Otherwise use the same comparison as a compound ON.
+    let mut shape = None;
+    let mut exact = true;
+    for (_, other) in right.rows.iter() {
+        interrupt::check()?;
+        let value = &other[r];
+        if *value == Null {
+            continue;
+        }
+        let kind = std::mem::discriminant(value);
+        if matches!(value, Text(_) | Timestamp(_)) || shape.replace(kind).is_some_and(|k| k != kind) {
+            exact = false;
+            break;
+        }
+    }
     let mut temp = None;
     let mut out = vec![];
     for mut row in rows {
+        interrupt::check()?;
         let mut found = false;
         if row[l] != Null {
+            if !exact || shape.is_some_and(|k| k != std::mem::discriminant(&row[l])) {
+                let test = Term::Binary(Box::new(Term::Field(l)), BinaryOperator::Eq,
+                    Box::new(Term::Field(row.len() + r)));
+                joins::append_matches(&mut out, row, right.rows.iter().map(|(_, v)| v), &test, outer, width)?;
+                continue;
+            }
             let ids = match right.lookup(r, &row[l])? {
                 Some(ids) => ids,
                 None => {
-                    let map = temp.get_or_insert_with(|| {
+                    if temp.is_none() {
                         let mut map = BTreeMap::<Cell, Vec<u64>>::new();
                         for (id, other) in right.rows.iter() {
+                            interrupt::check()?;
                             map.entry(other[r].clone()).or_default().push(*id);
                         }
-                        map
-                    });
-                    map.get(&row[l]).cloned().unwrap_or_default()
+                        temp = Some(map);
+                    }
+                    temp.as_ref()
+                        .unwrap()
+                        .get(&row[l])
+                        .cloned()
+                        .unwrap_or_default()
                 }
             };
             for id in ids {
+                interrupt::check()?;
                 let mut combined = row.clone();
                 combined.extend_from_slice(right.rows.get(&id).unwrap());
                 out.push(combined);
@@ -404,12 +497,18 @@ fn join(
 }
 
 impl Database {
+    fn view_context(&self, name: &str) -> Self {
+        let mut inner = self.clone();
+        inner.views.remove_mut(name);
+        inner.outer_rows.clear();
+        inner.selected = Some(schema::parts(name).0.into());
+        inner.catalog = None;
+        inner
+    }
+
     fn read_relation(&self, name: &str) -> Result<Table> {
         if let Some(q) = self.views.get(name) {
-            let mut inner = self.clone();
-            inner.views.remove_mut(name);
-            inner.selected = Some(schema::parts(name).0.into());
-            inner.catalog = None;
+            let inner = self.view_context(name);
             let (names, rows) = inner.select_rows(q, &mut [].iter(), false)?;
             Ok(Table::virtual_table(
                 &names.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -438,6 +537,15 @@ impl Database {
             })
             .collect();
         if self.wire_columns {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let fields = self.result_columns(q);
+                if fields.len() == names.len() {
+                    let types: Vec<_> = fields.iter().map(|(_, ty)| ty.code).collect();
+                    let metadata: Vec<_> = fields.iter().map(|(_, ty)| ty.metadata()).collect();
+                    return Ok(json!({"columns":names,"rows":rows,"column_types":types,"column_metadata":metadata}));
+                }
+            }
             return Ok(json!({"columns":names,"rows":rows}));
         }
         Ok(json!({"rows":rows}))
@@ -449,9 +557,8 @@ impl Database {
         args: &mut Args,
         arrays: bool,
     ) -> Result<(Vec<String>, Vec<Row>)> {
-        if q.with.is_some()
-            || matches!(&*q.body,SetExpr::Select(s) if s.from.iter().any(|f|std::iter::once(&f.relation).chain(f.joins.iter().map(|j|&j.relation)).any(|r|matches!(r,TableFactor::Derived{lateral:false,alias:Some(_),..}))))
-        {
+        interrupt::select(self.execution_limit_ms());
+        if q.with.is_some() {
             return self.expand_sources(q, args, arrays);
         }
         if matches!(&*q.body, SetExpr::SetOperation { .. }) {
@@ -462,20 +569,25 @@ impl Database {
             return Err("expected SELECT".into());
         };
         require(
-            s.from.len() <= 1
-                && matches!(s.distinct, None | Some(Distinct::Distinct))
+            matches!(s.distinct, None | Some(Distinct::Distinct))
                 && s.top.is_none()
                 && s.into.is_none()
                 && s.qualify.is_none()
                 && s.prewhere.is_none()
-                && s.named_window.is_empty()
                 && s.sort_by.is_empty()
                 && s.cluster_by.is_empty()
                 && s.distribute_by.is_empty(),
             "unsupported SELECT clause",
         )?;
+        let mut projection_args = joins::parameters(&s.projection, args)?;
         let mut unit = Table::default();
-        let (t, mut scope) = if let Some(TableFactor::JsonTable {
+        let (t, mut scope) = if let Some(TableFactor::Derived { subquery, alias, .. }) =
+            s.from.first().map(|f| &f.relation)
+        {
+            let alias = alias.as_ref().ok_or("1248 42000 Derived table requires an alias")?;
+            unit = self.derived_table(subquery, alias, args)?;
+            (&unit, unit.scope(&alias.name.value))
+        } else if let Some(TableFactor::JsonTable {
             json_expr,
             json_path,
             columns,
@@ -541,62 +653,55 @@ impl Database {
             (&unit, vec![])
         };
         let mut hidden: Vec<_> = (0..scope.len()).map(|i| t.hidden(i)).collect();
-        let mut joins = vec![];
-        for j in s.from.iter().flat_map(|from| &from.joins) {
-            let metadata = matches!(&j.relation,TableFactor::Table{name,..} if name.0.len()==2 && name.0[0].value.eq_ignore_ascii_case("information_schema"));
-            let (n, a) = if metadata {
-                relation(&j.relation)?
-            } else {
-                self.resolve_table(&j.relation)?
-            };
-            let a = if matches!(j.relation, TableFactor::Table { alias: Some(_), .. }) {
-                a
-            } else {
-                n.clone()
-            };
-            require(
-                !scope.iter().any(|(owner, _)| owner == &a),
-                "duplicate alias",
-            )?;
-            let right = if metadata {
-                self.metadata(&n)?
-            } else {
-                self.read_relation(&n)?
-            };
-            let start = scope.len();
-            scope.extend(right.scope(&a));
-            hidden.extend((0..scope.len() - start).map(|i| right.hidden(i)));
-            let (on, outer) = match &j.join_operator {
-                JoinOperator::Inner(JoinConstraint::On(e)) => (e, false),
-                JoinOperator::LeftOuter(JoinConstraint::On(e)) => (e, true),
-                _ => return Err("expected INNER or LEFT JOIN ON".into()),
-            };
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Eq,
-                right: rhs,
-            } = on
-            else {
-                return Err("expected equijoin".into());
-            };
-            let (mut l, mut r) = (col(&scope, left)?, col(&scope, rhs)?);
-            if l >= start {
-                std::mem::swap(&mut l, &mut r);
+        let mut joined = None;
+        let mut join_facts = None;
+        let mut star: Vec<_> = (0..scope.len()).collect();
+        for (index, from) in s.from.iter().enumerate() {
+            let comma = (index > 0).then_some((&from.relation, &JoinOperator::CrossJoin));
+            let sources = comma.into_iter().chain(from.joins.iter().map(|j| (&j.relation, &j.join_operator)));
+            for (source, op) in sources {
+                let rows = joined.take().unwrap_or_else(|| t.rows.iter().map(|(_, r)| r.clone()).collect());
+                let facts = join_facts.get_or_insert_with(|| table::JoinFacts::new(t));
+                joined = Some(self.join_source(rows, &mut scope, &mut hidden, &mut star,
+                    source, op, args, false, Some(facts))?);
             }
-            require(l < start && r >= start, "join must connect both sides")?;
-            joins.push((right, l, r - start, outer, scope.len() - start));
         }
-        let mut outputs = projection(&hidden, &s.projection, &scope, self, args, arrays)?;
-        let filter = if let Some(e) = &s.selection {
-            let mut filter = e.clone();
-            let _ = visit_expressions_mut(&mut filter, |expr| {
-                if matches!(expr,Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("CONNECTION_ID") && matches!(&f.args,FunctionArguments::List(a) if a.args.is_empty() && a.clauses.is_empty()) && f.over.is_none())
-                {
-                    *expr = Expr::Value(Literal::Number(self.session_id.to_string(), false));
+        let mut projection_items = std::borrow::Cow::Borrowed(&s.projection);
+        let mut windows = BTreeMap::new();
+        if !s.named_window.is_empty() {
+            // Bind a shared frame once, in SQL order after HAVING, even if
+            // several functions reference it in a different order.
+            let mut lookahead = args.clone();
+            let _ = joins::parameters(&s.selection, &mut lookahead)?;
+            let _ = joins::parameters(&s.group_by, &mut lookahead)?;
+            let _ = joins::parameters(&s.having, &mut lookahead)?;
+            for NamedWindowDefinition(id, expr) in &s.named_window {
+                let NamedWindowExpr::WindowSpec(spec) = expr else {
+                    return Err("unsupported window inheritance".into());
+                };
+                let mut spec = spec.clone();
+                let mut params = joins::parameters(&spec, &mut lookahead)?;
+                group::bind_keys(&mut spec, &scope, self, &mut params)?;
+                analytic::bind_frame(&mut spec.window_frame, &mut params)?;
+                require(params.len() == 0, "unused window parameter")?;
+                require(
+                    windows.insert(id.value.to_ascii_lowercase(), spec).is_none(),
+                    "3591 HY000 Duplicate window name",
+                )?;
+            }
+            for spec in windows.values() {
+                analytic::expand(spec.clone(), &windows)?;
+            }
+            for item in projection_items.to_mut() {
+                if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
+                    analytic::resolve(expr, &windows)?;
                 }
-                std::ops::ControlFlow::<()>::Continue(())
-            });
-            self.subterm(&filter, &scope, args)?
+            }
+        }
+        let mut outputs = projection(&hidden, &star, &projection_items, &scope, self, &mut projection_args, arrays)?;
+        require(projection_args.len() == 0, "unused projection parameter")?;
+        let filter = if let Some(e) = &s.selection {
+            self.subterm(e, &scope, args)?
         } else {
             Term::Const(Num(1))
         };
@@ -604,35 +709,64 @@ impl Database {
             return Err("unsupported grouping".into());
         };
         require(modifiers.is_empty(), "unsupported grouping modifier")?;
-        let keys = exprs
-            .iter()
-            .map(|e| col(&scope, e))
-            .collect::<Result<Vec<_>>>()?;
-        let visible = outputs.len();
-        let mut having = s.having.clone();
-        if let Some(e) = &mut having {
-            bind_aggregates(e, &mut outputs, &scope, self, args)?;
-        }
-        let grouped = !keys.is_empty()
-            || outputs
-                .iter()
-                .any(|(_, o)| matches!(o, Output::Aggregate(..)));
-        if grouped {
-            for (_, o) in &outputs {
-                require(
-                    !matches!(
-                        o,
-                        Output::Scalar(_) | Output::Window(..) | Output::Routine(..)
-                    ),
-                    "grouped scalar unsupported",
-                )?;
-                if let Output::Field(i) = o {
-                    require(keys.contains(i), "column missing from GROUP BY")?;
-                }
+        let (exprs, rollup) = group::keys(exprs)?;
+        // Resolve a selected expression once, including any bound parameters.
+        // Source columns take precedence over aliases in GROUP BY.
+        let selected = |e: &Expr| {
+            if projection_items.len() != outputs.len() {
+                return None;
+            }
+            projection_items.iter().position(|item| match item {
+                SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => expr == e,
+                _ => false,
+            })
+        };
+        let mut keys = vec![];
+        let mut grouped_outputs = vec![];
+        for e in &exprs {
+            if let Ok(i) = col(&scope, e) {
+                keys.push(Term::Field(i));
+                continue;
+            }
+            let index = ordinal(e, outputs.len(), "group")?.or_else(|| match e {
+                Expr::Identifier(n) => outputs.iter().position(|(k, _)| k.eq_ignore_ascii_case(&n.value)),
+                _ => selected(e),
+            });
+            if let Some(i) = index {
+                grouped_outputs.push((i, keys.len()));
+                keys.push(match &outputs[i].1 {
+                    Output::Field(index) => Term::Field(*index),
+                    Output::Scalar(term) => term.clone(),
+                    Output::Constant(value) => Term::Const(value.clone()),
+                    _ => return Err("1056 42000 Cannot group on this expression".into()),
+                });
+            } else {
+                keys.push(self.subterm(e, &scope, args)?);
             }
         }
-
+        let mut determined = vec![false; scope.len()];
+        for key in &keys {
+            if let Term::Field(i) = key {
+                determined[*i] = true;
+            }
+        }
+        if !rollup {
+            determined = match join_facts {
+                Some(facts) => facts.determine(determined, &filter),
+                None => t.dependencies(determined, &filter),
+            };
+        }
+        let grouped_field = |i: usize| determined[i];
+        let visible = outputs.len();
+        let having = s.having.as_ref().map(|e| {
+            group::having(e, &mut outputs, &scope, &determined, self, args)
+        }).transpose()?;
+        let _ = joins::parameters(&s.named_window, args)?;
+        let before_order = outputs.len();
+        let mut grouped = !keys.is_empty() || outputs.iter().any(|(_, o)| analytic::grouped(o));
         let mut ordering = vec![];
+        let mut sort_terms = vec![];
+        let aliases: Scope = outputs[..visible].iter().map(|(n,_)| (String::new(), n.clone())).collect();
         if let Some(order) = &q.order_by {
             require(order.interpolate.is_none(), "unsupported ordering")?;
             for e in &order.exprs {
@@ -640,7 +774,9 @@ impl Database {
                     e.nulls_first.is_none() && e.with_fill.is_none(),
                     "unsupported ordering options",
                 )?;
-                let alias = if let Expr::Identifier(n) = &e.expr {
+                let alias = if let Some(i) = ordinal(&e.expr, visible, "order")? {
+                    Some(i)
+                } else if let Expr::Identifier(n) = &e.expr {
                     outputs
                         .iter()
                         .position(|(k, _)| k.eq_ignore_ascii_case(&n.value))
@@ -650,14 +786,46 @@ impl Database {
                 let i = if let Some(i) = alias {
                     i
                 } else {
-                    let field = col(&scope, &e.expr)?;
+                    if !matches!(e.expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                        let mut expr = e.expr.clone();
+                        if analytic::resolve(&mut expr, &windows)? {
+                            let o = Output::parse(&expr, &scope, self, args)?;
+                            grouped |= analytic::grouped(&o);
+                            ordering.push((outputs.len(), e.asc.unwrap_or(true)));
+                            outputs.push((String::new(), o));
+                            continue;
+                        }
+                        let mut trial = args.clone();
+                        if let Ok(term) = self.subterm(&e.expr, &aliases, &mut trial) {
+                            if (0..visible).any(|i| term.references(i)) {
+                                *args = trial;
+                                ordering.push((outputs.len(), e.asc.unwrap_or(true)));
+                                sort_terms.push((outputs.len(), term));
+                                outputs.push((String::new(), Output::Constant(Null)));
+                                continue;
+                            }
+                        }
+                        let output = Output::parse(&e.expr, &scope, self, args)?;
+                        require(
+                            if grouped { matches!(output, Output::Aggregate(..) | Output::Collection(_) | Output::Formula(..) | Output::Grouping(..)) }
+                            else { matches!(output, Output::Scalar(_) | Output::Constant(_)) },
+                            "unsupported ORDER BY expression",
+                        )?;
+                        ordering.push((outputs.len(), e.asc.unwrap_or(true)));
+                        outputs.push((String::new(), output));
+                        continue;
+                    }
+                    let Term::Field(field) = self.query_column(&scope, &e.expr)? else {
+                        // An outer column is constant within this invocation.
+                        continue;
+                    };
                     outputs
                         .iter()
                         .position(|(_, o)| matches!(o,Output::Field(i) if *i==field))
                         .map_or_else(
                             || -> Result<usize> {
                                 require(
-                                    !grouped || keys.contains(&field),
+                                    !grouped || grouped_field(field),
                                     "ungrouped ORDER BY field",
                                 )?;
                                 outputs.push((String::new(), Output::Field(field)));
@@ -669,66 +837,120 @@ impl Database {
                 ordering.push((i, e.asc.unwrap_or(true)));
             }
         }
-        let rows = if joins.is_empty() {
-            t.matching(&filter)?
-                .into_iter()
-                .map(|id| t.rows.get(&id).unwrap().clone())
-                .collect::<Vec<_>>()
-        } else {
-            let mut rows = t.rows.iter().map(|(_, r)| r.clone()).collect();
-            for (right, l, r, outer, width) in joins {
-                rows = join(rows, &right, l, r, outer, width)?;
+        let ordered_columns = outputs.len();
+        let deferred = analytic::Deferred::split(&mut outputs, scope.len(), having.as_ref())?;
+        // Simple windows can read the source directly. Other windows use
+        // hidden projected columns to preserve grouping and HAVING semantics.
+        let direct = !grouped && having.is_none() && outputs.iter().all(|(_,o)| {
+            !matches!(o, Output::Window(w) if w.inputs.iter().any(|o| !matches!(o, Output::Field(_))))
+        });
+        for i in 0..outputs.len() {
+            let offset = outputs.len();
+            if let Output::Window(w) = &mut outputs[i].1 {
+                if having.as_ref().is_some_and(|test| test.references(i)) {
+                    return Err("3594 HY000 Window alias in HAVING".into());
+                }
+                let inputs = std::mem::take(&mut w.inputs);
+                if direct {
+                    w.positions = inputs.iter().map(|o| match o {
+                        Output::Field(k) => *k,
+                        _ => unreachable!("direct window input"),
+                    }).collect();
+                } else {
+                    w.positions = (offset..offset + inputs.len()).collect();
+                    outputs.extend(inputs.into_iter().map(|o| (String::new(), o)));
+                }
             }
+        }
+        if grouped {
+            for (index, (_, o)) in outputs.iter().enumerate() {
+                if grouped_outputs.iter().any(|&(i,_)| i == index) {
+                    continue;
+                }
+                if let Output::Scalar(term) = o {
+                    require((0..scope.len()).all(|i| !term.references(i) || grouped_field(i)),
+                        "1055 42000 Column missing from GROUP BY")?;
+                }
+                require(!matches!(o, Output::Routine(..)),
+                    "grouped routine unsupported")?;
+                if let Output::Field(i) = o {
+                    require(grouped_field(*i), if keys.is_empty() {
+                        "1140 42000 Nonaggregated column missing from GROUP BY"
+                    } else {
+                        "1055 42000 Nonaggregated column missing from GROUP BY"
+                    })?;
+                }
+            }
+        }
+
+        for (_, output) in &mut outputs {
+            output.resolve_group(&scope, &keys, &exprs, rollup, &determined)?;
+        }
+        let rows = if let Some(rows) = joined {
             let mut filtered = vec![];
             for row in rows {
+                interrupt::check()?;
                 if filter.matches(&row)? {
                     filtered.push(row)
                 }
             }
             filtered
+        } else {
+            t.matching(&filter)?
+                .into_iter()
+                .map(|id| t.rows.get(&id).unwrap().clone())
+                .collect::<Vec<_>>()
         };
-        let project = |group: &[Row]| {
-            outputs
-                .iter()
-                .map(|(_, o)| o.compute(group))
-                .collect::<Result<Row>>()
+        let project = |group: &[Row], keep: usize| {
+            interrupt::check()?;
+            let mut base = std::borrow::Cow::Borrowed(group.first().map(Vec::as_slice).unwrap_or(&[]));
+            if group.is_empty() {
+                base = std::borrow::Cow::Owned(vec![Null; scope.len()]);
+            }
+            for key in keys.iter().skip(keep) {
+                if let Term::Field(i) = key {
+                    base.to_mut()[*i] = Null;
+                }
+            }
+            outputs.iter().enumerate().map(|(i,(_,o))| {
+                if grouped_outputs.iter().any(|&(j,k)| i == j && k >= keep) {
+                    Ok(Null)
+                } else {
+                    o.compute(group, &base, keep)
+                }
+            }).collect::<Result<Row>>()
         };
         let mut results = Vec::new();
+        let mut rows = rows;
         if grouped {
             let mut groups = BTreeMap::<Row, Vec<Row>>::new();
             if keys.is_empty() {
                 groups.insert(vec![], vec![]);
             }
-            for row in rows {
+            for row in std::mem::take(&mut rows) {
+                interrupt::check()?;
                 groups
-                    .entry(keys.iter().map(|i| row[*i].clone()).collect())
+                    .entry(keys.iter().map(|key| key.eval(&row)).collect::<Result<Row>>()?)
                     .or_default()
                     .push(row)
             }
-            for group in groups.values() {
-                results.push(project(group)?)
+            if rollup {
+                group::roll_up(groups, keys.len(), |group, keep| {
+                    results.push(project(group, keep)?);
+                    Ok(())
+                })?;
+            } else {
+                for group in groups.values() {
+                    results.push(project(group, keys.len())?)
+                }
             }
         } else {
             for row in &rows {
-                results.push(project(std::slice::from_ref(row))?);
-            }
-            for (i, (_, o)) in outputs.iter().enumerate() {
-                if let Output::Window(name, field, w) = o {
-                    for (r, v) in results
-                        .iter_mut()
-                        .zip(sets::window(name, *field, w, &scope, &rows)?)
-                    {
-                        r[i] = v;
-                    }
-                }
+                interrupt::check()?;
+                results.push(project(std::slice::from_ref(row), 0)?);
             }
         }
-        if let Some(e) = &having {
-            let scope = outputs
-                .iter()
-                .map(|(n, _)| (String::new(), n.clone()))
-                .collect();
-            let test = self.subterm(e, &scope, args)?;
+        if let Some(test) = having {
             let mut keep = vec![];
             for r in results {
                 if test.matches(&r)? {
@@ -736,6 +958,33 @@ impl Database {
                 }
             }
             results = keep;
+        }
+        for (i, (_, o)) in outputs.iter().enumerate() {
+            if let Output::Window(w) = o {
+                if !direct {
+                    w.normalize_keys(&mut results)?;
+                }
+                let values = w.evaluate(if direct { &rows } else { &results })?;
+                for (row, value) in results.iter_mut().zip(values) {
+                    row[i] = value;
+                }
+            }
+        }
+        for formula in deferred {
+            formula.apply(&mut results)?;
+        }
+        if !sort_terms.is_empty() {
+            for row in &mut results {
+                let mut input = row[..visible].to_vec();
+                for v in &mut input {
+                    if matches!(v, Sum(_) | Average(_)) {
+                        *v = Wide(v.big()?);
+                    }
+                }
+                for (index, term) in &sort_terms {
+                    row[*index] = term.eval(&input)?;
+                }
+            }
         }
         results.sort_by(|a, b| {
             for &(i, asc) in &ordering {
@@ -752,7 +1001,7 @@ impl Database {
         }
         if s.distinct.is_some() {
             require(
-                visible == outputs.len(),
+                before_order == ordered_columns,
                 "3065 HY000 ORDER BY expression missing from DISTINCT list",
             )?;
             let mut seen = std::collections::BTreeSet::new();
@@ -792,36 +1041,22 @@ pub(super) fn paginate(q: &Query, args: &mut Args, results: &mut Vec<Row>) -> Re
     Ok(())
 }
 
-fn bind_aggregates(
-    e: &mut Expr,
-    outputs: &mut Vec<(String, Output)>,
-    scope: &Scope,
-    db: &Database,
-    args: &mut Args,
-) -> Result<()> {
-    match e {
-        Expr::Function(f)
-            if matches!(
-                f.name.to_string().to_ascii_uppercase().as_str(),
-                "SUM" | "COUNT" | "MIN" | "MAX" | "AVG"
-            ) =>
-        {
-            let name = format!("\0having{}", outputs.len());
-            outputs.push((name.clone(), Output::parse(e, scope, db, args)?));
-            *e = Expr::Identifier(Ident::new(name));
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            bind_aggregates(left, outputs, scope, db, args)?;
-            bind_aggregates(right, outputs, scope, db, args)?;
-        }
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
-            bind_aggregates(inner, outputs, scope, db, args)?
-        }
-        _ => {}
+pub(super) fn integer_total(name: &str, sum: i128, count: i128) -> Cell {
+    match name {
+        "COUNT" => Num(count as i64),
+        _ if count == 0 => Null,
+        "SUM" => Sum(sum),
+        _ => Average(((sum.abs() * 10000 + count / 2) / count) * sum.signum()),
     }
-    Ok(())
 }
 
-pub(super) fn aggregate(name: &str, field: Option<usize>, rows: &[Row]) -> Result<Cell> {
-    Output::Aggregate(name.to_string(), field, false).compute(rows)
+pub(super) fn ordinal(e: &Expr, width: usize, clause: &str) -> Result<Option<usize>> {
+    if let Expr::Value(Literal::Number(n, _)) = e {
+        if n.bytes().all(|b| b.is_ascii_digit()) {
+            return n.parse::<usize>().ok().filter(|i| (1..=width).contains(i))
+                .map(|i| Some(i - 1))
+                .ok_or_else(|| format!("1054 42S22 Unknown column '{n}' in '{clause} clause'"));
+        }
+    }
+    Ok(None)
 }

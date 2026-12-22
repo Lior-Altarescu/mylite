@@ -1,6 +1,19 @@
 # Local server benchmark
 
-### Local rc.8 server measurements
+## Phase 90 local measurements
+
+Linux x64, Node 24.22.3, mysql2 3.27.0 and Rust 1.100.1. Each value is the median of three runs of `npm run bench:server`. The TCP and Unix columns show checked prepared primary-key reads per second. The pool uses four TCP clients. Each run measured five launches and five timed batches per transport after warmup. Server RSS excludes Node. Host load and hardware affect these figures. No Oracle MySQL reference process ran in this measurement.
+
+| Profile | Server ready | Pair ready | Server RSS | TCP | TCP pool | Unix |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8.4 | 7.12 ms | 8.60 ms | 8.8 MiB | 6,924 | 13,334 | 7,644 |
+| 9.7 | 7.09 ms | 6.56 ms | 9.0 MiB | 10,243 | 13,340 | 6,739 |
+| 26.7 | 6.16 ms | 6.87 ms | 8.9 MiB | 9,950 | 15,111 | 7,562 |
+| 26.10 | 6.84 ms | 6.45 ms | 8.8 MiB | 7,077 | 16,509 | 6,206 |
+
+[Raw phase 90 measurements](server-performance-90.json)
+
+## Local rc.8 server measurements
 
 Prepared primary-key reads per second on Linux x64 using mysql2. The pool column measures four concurrent TCP clients. The other throughput columns use one client each. Compare the Unix columns for the same transport.
 

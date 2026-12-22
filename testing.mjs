@@ -45,3 +45,40 @@ export class MyLiteDBContainer {
     return MyLiteDBServer.start({ ...this.#options, ...options });
   }
 }
+
+// The slots are stable even when the writable role moves to another node.
+export class MyLiteDBClusterTestkit {
+  static async start(options = {}) {
+    const coPrimary = options.coPrimary ?? true;
+    const replicas = options.replicas ?? (coPrimary ? 2 : 1);
+    if (coPrimary && replicas < 2)
+      throw RangeError("A co-primary and a replica require two slots");
+    const cluster = await MyLiteDBCluster.start({
+      ...options,
+      replicas,
+      coPrimary,
+    });
+    return new MyLiteDBClusterTestkit(cluster, coPrimary);
+  }
+  constructor(cluster, dual) {
+    this.cluster = cluster;
+    this.masterTestkit = cluster.nodes[0];
+    this.coMasterTestkit = dual ? cluster.nodes[1] : undefined;
+    this.replicaTestkit = cluster.nodes[dual ? 2 : 1];
+  }
+  get slaveTestkit() {
+    return this.replicaTestkit;
+  }
+  reset() {
+    return this.cluster.reset();
+  }
+  resetReplications() {
+    return this.cluster.resetReplications();
+  }
+  stop() {
+    return this.cluster.stop();
+  }
+}
+export function withClusterTestkit(fn, options) {
+  return using(MyLiteDBClusterTestkit, fn, options);
+}

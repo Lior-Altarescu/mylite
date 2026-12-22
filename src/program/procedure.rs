@@ -2,6 +2,7 @@ use super::*;
 
 // Compile local references once. Every invocation gets a fresh frame of cells.
 #[derive(Clone)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(super) enum Step {
     Assign(usize, Term),
     Handler(String, bool, Action),
@@ -11,7 +12,7 @@ pub(super) enum Step {
     Close(String),
     Unless(Term, usize),
     Jump(usize),
-    Sql(Box<Statement>, Vec<usize>, Vec<usize>),
+    Sql(Box<Statement>, syntax::WriteBounds, Vec<usize>, Vec<usize>),
 }
 
 // Branch destinations are resolved when the matching block closes.
@@ -20,7 +21,12 @@ enum Block {
         test: Option<usize>,
         exits: Vec<usize>,
     },
-    While(usize),
+    Loop {
+        kind: String,
+        label: Option<String>,
+        start: usize,
+        exits: Vec<usize>,
+    },
 }
 fn target(steps: &mut [Step], i: usize, to: usize) {
     match &mut steps[i] {
@@ -66,16 +72,42 @@ fn bind_locals(tokens: &mut [Token], names: &[String]) -> Vec<usize> {
     bindings
 }
 #[derive(Clone)]
+#[cfg_attr(feature = "replication", derive(serde::Serialize, serde::Deserialize))]
 pub(super) enum Action {
     Set(usize, Term),
     Errno(usize),
     Resignal,
+}
+// Keep numeric error codes and SQLSTATEs in distinct namespaces, including
+// when a five-digit errno has the same spelling as a SQLSTATE.
+fn condition(tokens: &[Token]) -> Result<(String, &[Token])> {
+    match tokens {
+        [Token::Number(n, _), tail @ ..] => {
+            let errno = n.parse::<u16>().ok().filter(|v| *v > 0).ok_or("1525 HY000 Invalid error code")?;
+            Ok((format!("#{errno}"), tail))
+        }
+        [key, rest @ ..] if word(key) == "SQLSTATE" => {
+            let rest = match rest {
+                [value, tail @ ..] if word(value) == "VALUE" => tail,
+                _ => rest,
+            };
+            let [Token::SingleQuotedString(state), tail @ ..] = rest else {
+                return Err(UNBALANCED.into());
+            };
+            require(state.len() == 5 && state.bytes().all(|c| c.is_ascii_alphanumeric())
+                && !state.starts_with("00"), "1407 42000 Bad SQLSTATE")?;
+            Ok((state.to_ascii_uppercase(), tail))
+        }
+        _ => Err(UNBALANCED.into()),
+    }
 }
 pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) -> Result<Program> {
     let mut steps = vec![];
     let mut declaring = true;
     let mut cursors = std::collections::BTreeMap::new();
     let mut blocks = Vec::new();
+    let mut named = std::collections::BTreeMap::new();
+    let mut conditions = std::collections::BTreeSet::new();
     let mut body = body;
     if let [start, inner @ .., end] = body {
         if word(start) == "BEGIN" && word(end) == "END" {
@@ -93,7 +125,18 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
         let mut part = part;
         // THEN, ELSE and DO introduce a statement without a semicolon.
         while let Some(first) = part.first() {
-            let keyword = word(first);
+            let (label, keyword) = if let [label, Token::Colon, cmd, ..] = part {
+                require(matches!(word(cmd).as_str(), "LOOP" | "WHILE" | "REPEAT"), UNBALANCED)?;
+                let label = ident(label)?;
+                require(
+                    !blocks.iter().any(|b| matches!(b, Block::Loop { label: Some(n), .. } if n == &label)),
+                    "1309 42000 Redefining label",
+                )?;
+                part = &part[2..];
+                (Some(label), word(cmd))
+            } else {
+                (None, word(first))
+            };
             match keyword.as_str() {
                 "ELSE" | "ELSEIF" => {
                     let Some(Block::If { test, exits }) = blocks.last_mut() else {
@@ -116,6 +159,27 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
                     steps.push(Step::Unless(expression(&part[1..end], &names)?, 0));
                     part = &part[end + 1..];
                 }
+                "LOOP" | "REPEAT" => {
+                    declaring = false;
+                    blocks.push(Block::Loop { kind: keyword, label, start: steps.len(), exits: vec![] });
+                    part = &part[1..];
+                }
+                "UNTIL" => {
+                    let Some(Block::Loop { kind, label, start, exits }) = blocks.pop() else {
+                        return Err(UNBALANCED.into());
+                    };
+                    let end = part.iter().rposition(|t| word(t) == "END").ok_or(UNBALANCED)?;
+                    require(kind == "REPEAT" && matches!(&part[end+1..], [t] | [t, _] if word(t) == kind), UNBALANCED)?;
+                    if let Some(t) = part.get(end+2) {
+                        require(Some(ident(t)?) == label, "1310 42000 End-label mismatch")?;
+                    }
+                    steps.push(Step::Unless(expression(&part[1..end], &names)?, start));
+                    let dest = steps.len();
+                    for i in exits {
+                        target(&mut steps, i, dest);
+                    }
+                    part = &[];
+                }
                 "IF" | "WHILE" => {
                     declaring = false;
                     let delimiter = if keyword == "IF" { "THEN" } else { "DO" };
@@ -131,12 +195,12 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
                             exits: vec![],
                         }
                     } else {
-                        Block::While(index)
+                        Block::Loop { kind: keyword, label, start: index, exits: vec![index] }
                     });
                     part = &part[end + 1..];
                 }
                 "END" => {
-                    require(part.len() == 2, UNBALANCED)?;
+                    require(part.len() == 2 || (part.len() == 3 && matches!(word(&part[1]).as_str(), "LOOP" | "WHILE")), UNBALANCED)?;
                     match (blocks.pop(), word(&part[1]).as_str()) {
                         (Some(Block::If { test, exits }), "IF") => {
                             let dest = steps.len();
@@ -144,10 +208,15 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
                                 target(&mut steps, i, dest);
                             }
                         }
-                        (Some(Block::While(i)), "WHILE") => {
-                            steps.push(Step::Jump(i));
-                            let dest = steps.len();
-                            target(&mut steps, i, dest);
+                        (Some(Block::Loop { kind, label, start, exits }), end @ ("LOOP" | "WHILE")) if kind == end => {
+                            if let Some(end) = part.get(2) {
+                                require(Some(ident(end)?) == label, "1310 42000 End-label mismatch")?;
+                            }
+                            steps.push(Step::Jump(start));
+                            let end = steps.len();
+                            for i in exits {
+                                target(&mut steps, i, end);
+                            }
                         }
                         _ => return Err(UNBALANCED.into()),
                     }
@@ -161,7 +230,17 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
         }
         if let [cmd, name, ty, rest @ ..] = part {
             if word(cmd) == "DECLARE" {
+                if declaring && word(ty) == "CONDITION" {
+                    require(cursors.is_empty() && conditions.is_empty(), "1337 42000 Condition after cursor or handler")?;
+                    let [f, value @ ..] = rest else { return Err(UNBALANCED.into()) };
+                    let (key, tail) = condition(value)?;
+                    require(word(f) == "FOR" && tail.is_empty(), UNBALANCED)?;
+                    require(named.insert(ident(name)?.to_ascii_lowercase(), key).is_none(),
+                        "1332 42000 Duplicate condition")?;
+                    continue;
+                }
                 if declaring && word(ty) == "CURSOR" {
+                    require(conditions.is_empty(), "1338 42000 Cursor declaration after handler")?;
                     let [f, query @ ..] = rest else {
                         return Err(UNBALANCED.into());
                     };
@@ -188,12 +267,12 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
                     let (cond, action) = match (word(c).as_str(), action) {
                         ("NOT", [found, a @ ..]) if word(found) == "FOUND" => ("02".into(), a),
                         ("SQLEXCEPTION", a) => ("exception".into(), a),
-                        ("SQLSTATE", [Token::SingleQuotedString(state), a @ ..]) => {
-                            (state.clone(), a)
-                        }
-                        _ if matches!(c, Token::Number(..)) => (c.to_string(), action),
-                        _ => return Err(UNBALANCED.into()),
+                        ("SQLSTATE", _) => condition(&rest[1..])?,
+                        _ if matches!(c, Token::Number(..)) => condition(&rest[1..])?,
+                        _ => (named.get(&ident(c)?.to_ascii_lowercase())
+                            .ok_or("1319 42000 Undefined condition")?.clone(), action),
                     };
+                    require(conditions.insert(cond.clone()), "1413 42000 Duplicate handler")?;
                     let assign = match action {
                         [set, t, Token::Eq, e @ ..] if word(set) == "SET" => {
                             Action::Set(slot(&names, t)?, expression(e, &names)?)
@@ -217,6 +296,7 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
                     declaring && matches!(word(ty).as_str(), "INT" | "INTEGER" | "BIGINT"),
                     "1064 42000 Expected integer declaration",
                 )?;
+                require(cursors.is_empty() && conditions.is_empty(), "1337 42000 Variable after cursor or handler")?;
                 let name = ident(name)?;
                 require(!names.contains(&name), "1331 42000 Duplicate variable")?;
                 let value = match rest {
@@ -230,16 +310,44 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
             }
         }
         declaring = false;
+        if let [cmd, label] = part {
+            if matches!(word(cmd).as_str(), "LEAVE" | "ITERATE") {
+                let name = ident(label)?;
+                let Some(Block::Loop { start, exits, .. }) = blocks.iter_mut().rev()
+                    .find(|b| matches!(b, Block::Loop { label: Some(label), .. } if label == &name))
+                else {
+                    return Err("1308 42000 Unknown loop label".into());
+                };
+                if word(cmd) == "LEAVE" {
+                    exits.push(steps.len());
+                }
+                steps.push(Step::Jump(*start));
+                continue;
+            }
+        }
+        // FETCH NEXT FROM c and FETCH FROM c share the ordinary FETCH path.
+        let fetch;
+        if word(&part[0]) == "FETCH" {
+            let skip = match &part[1..] {
+                [n, f, ..] if word(n) == "NEXT" && word(f) == "FROM" => 2,
+                [f, ..] if word(f) == "FROM" => 1,
+                _ => 0,
+            };
+            if skip > 0 {
+                fetch = [&part[..1], &part[1 + skip..]].concat();
+                part = &fetch;
+            }
+        }
         match part {
-            [cmd, state, Token::SingleQuotedString(code), rest @ ..]
-                if word(cmd) == "SIGNAL" && word(state) == "SQLSTATE" =>
-            {
-                require(
-                    code.len() == 5
-                        && code.bytes().all(|c| c.is_ascii_alphanumeric())
-                        && !code.starts_with("00"),
-                    "1407 42000 Bad SQLSTATE",
-                )?;
+            [cmd, state, tail @ ..] if word(cmd) == "SIGNAL" => {
+                let (code, rest) = if word(state) == "SQLSTATE" {
+                    condition(&part[1..])?
+                } else {
+                    let key = named.get(&ident(state)?.to_ascii_lowercase())
+                        .ok_or("1319 42000 Undefined condition")?;
+                    require(!key.starts_with('#'), "1646 HY000 SIGNAL requires a SQLSTATE condition")?;
+                    (key.clone(), tail)
+                };
                 let msg = match rest {
                     [] => "Unhandled user-defined exception",
                     [set, m, Token::Eq, Token::SingleQuotedString(text)]
@@ -299,23 +407,20 @@ pub(super) fn compile(body: &[Token], mut names: Vec<String>, modes: Vec<Mode>) 
             }
         }
         let bindings = bind_locals(&mut tokens, &names);
-        let mut parsed = Parser::new(&MySqlDialect {})
-            .with_tokens(tokens)
-            .parse_statements()
-            .map_err(|e| e.to_string())?;
+        let (stmt, bounds) = syntax::statement_tokens(tokens)?;
         require(
-            parsed.len() == 1
-                && matches!(
-                    parsed[0],
-                    Statement::Update { .. }
-                        | Statement::Insert(_)
-                        | Statement::Delete(_)
-                        | Statement::Query(_)
-                ),
+            matches!(
+                stmt,
+                Statement::Update { .. }
+                    | Statement::Insert(_)
+                    | Statement::Delete(_)
+                    | Statement::Query(_)
+            ),
             "expected routine statement",
         )?;
         steps.push(Step::Sql(
-            Box::new(parsed.pop().unwrap()),
+            Box::new(stmt),
+            bounds,
             bindings,
             targets,
         ));
@@ -343,6 +448,7 @@ impl Program {
         let mut cursors = std::collections::BTreeMap::new();
         let mut handlers = vec![];
         while let Some(step) = self.steps.get(pc) {
+            interrupt::check()?;
             require(remaining > 0, "1317 70100 Procedure step limit exceeded")?;
             remaining -= 1;
             pc += 1;
@@ -388,14 +494,14 @@ impl Program {
                     Step::Assign(i, e) => {
                         frame[*i] = integer(e.eval(frame)?)?;
                     }
-                    Step::Sql(stmt, bindings, targets) => {
+                    Step::Sql(stmt, bounds, bindings, targets) => {
                         let params: Vec<_> = bindings
                             .iter()
                             .map(|&i| internal_value(&frame[i]))
                             .collect();
                         if targets.is_empty() {
-                            result =
-                                db.statement((*stmt.clone(), Default::default()), &params, arrays)?;
+                            let options = syntax::Options { bounds: bounds.clone(), ..Default::default() };
+                            result = db.statement((*stmt.clone(), options), &params, arrays)?;
                         } else {
                             let Statement::Query(q) = stmt.as_ref() else {
                                 return Err("expected SELECT".into());
@@ -428,7 +534,7 @@ impl Program {
                 let state = parts.next().unwrap_or("");
                 let handler = handlers
                     .iter()
-                    .find(|(c, _, _)| *c == errno)
+                    .find(|(c, _, _)| c.strip_prefix('#') == Some(errno))
                     .or_else(|| handlers.iter().find(|(c, _, _)| *c == state))
                     .or_else(|| {
                         handlers.iter().find(|(c, _, _)| {

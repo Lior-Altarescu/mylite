@@ -1,19 +1,19 @@
-26.7.0 399 live comparisons passed
 9.7.4 399 live comparisons passed
-26.10.0 399 live comparisons passed
 8.4.10 399 live comparisons passed
-8.4.10 84 / 84
+26.7.0 399 live comparisons passed
+26.10.0 399 live comparisons passed
 26.10.0 84 / 84
 26.7.0 84 / 84
 9.7.4 84 / 84
+8.4.10 84 / 84
 8.4.10 10894 / 10894 scalar values matched
 9.7.4 10894 / 10894 scalar values matched
-26.10.0 10894 / 10894 scalar values matched
 26.7.0 10894 / 10894 scalar values matched
-9.7.4 106 database checks passed
+26.10.0 10894 / 10894 scalar values matched
+26.10.0 106 database checks passed
 26.7.0 106 database checks passed
 8.4.10 106 database checks passed
-26.10.0 106 database checks passed
+9.7.4 106 database checks passed
 8.4.10 phase 31 14 / 14
 8.4.10 phase 32 15 / 15
 8.4.10 phase 33 14 / 14
@@ -110,18 +110,18 @@
 26.10.0 phase 52 12 / 12
 26.10.0 phase 53 6 / 6
 26.10.0 phase 54 11 / 11
-8.4.10 79 / 79 server checks
-9.7.4 79 / 79 server checks
-26.7.0 79 / 79 server checks
-26.10.0 79 / 79 server checks
+8.4.10 100 / 100 server checks
+9.7.4 100 / 100 server checks
+26.7.0 100 / 100 server checks
+26.10.0 100 / 100 server checks
 8.4.10 952 matched prepared GTID and application checks
 9.7.4 952 matched prepared GTID and application checks
 26.7.0 952 matched prepared GTID and application checks
 26.10.0 952 matched prepared GTID and application checks
-26.10.0 7 concurrent read, update and lock checks matched
-8.4.10 7 concurrent read, update and lock checks matched
-9.7.4 7 concurrent read, update and lock checks matched
-26.7.0 7 concurrent read, update and lock checks matched
+8.4.10 12 concurrent read, update and lock checks matched
+26.10.0 12 concurrent read, update and lock checks matched
+26.7.0 12 concurrent read, update and lock checks matched
+9.7.4 12 concurrent read, update and lock checks matched
 8.4.10 51 mysql2 wire comparisons passed
 9.7.4 51 mysql2 wire comparisons passed
 26.7.0 51 mysql2 wire comparisons passed
@@ -246,7 +246,7 @@
   'prisma diff',
   'prisma deploy and replay'
 ]
-8.4.10 replica state, topology and rows matched [
+8.4.10 cluster and independent replica state, topology and rows matched [
   [ { id: 2 } ],
   1,
   'No',
@@ -256,7 +256,7 @@
   'Yes',
   [ { id: 2 }, { id: 3 } ]
 ]
-9.7.4 replica state, topology and rows matched [
+9.7.4 cluster and independent replica state, topology and rows matched [
   [ { id: 2 } ],
   1,
   'No',
@@ -266,7 +266,7 @@
   'Yes',
   [ { id: 2 }, { id: 3 } ]
 ]
-26.7.0 replica state, topology and rows matched [
+26.7.0 cluster and independent replica state, topology and rows matched [
   [ { id: 2 } ],
   1,
   'No',
@@ -276,7 +276,7 @@
   'Yes',
   [ { id: 2 }, { id: 3 } ]
 ]
-26.10.0 replica state, topology and rows matched [
+26.10.0 cluster and independent replica state, topology and rows matched [
   [ { id: 2 } ],
   1,
   'No',

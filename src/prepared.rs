@@ -202,9 +202,30 @@ impl Database {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct WireType {
+    pub code: u8,
+    pub unsigned: bool,
+    pub length: u32,
+    pub decimals: u8,
+}
+
+impl WireType {
+    pub(crate) fn new(code: u8, length: u32) -> Self {
+        Self { code, unsigned: false, length, decimals: 0 }
+    }
+    pub fn metadata(self) -> Value {
+        json!({"unsigned":self.unsigned, "length":self.length, "decimals":self.decimals})
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Database {
     pub fn prepared_columns(&self, id: u32) -> Vec<(String, u8)> {
+        self.prepared_fields(id).into_iter().map(|(name, ty)| (name, ty.code)).collect()
+    }
+
+    pub fn prepared_fields(&self, id: u32) -> Vec<(String, WireType)> {
         let Some(Plan {
             cmd: Command::Sql(Statement::Query(q), _),
             ..
@@ -212,29 +233,6 @@ impl Database {
         else {
             return vec![];
         };
-        let SetExpr::Select(s) = &*q.body else {
-            return vec![];
-        };
-        let table = match s.from.as_slice() {
-            [source] if source.joins.is_empty() => self
-                .resolve_table(&source.relation)
-                .ok()
-                .and_then(|(name, _)| self.tables.get(&name)),
-            _ => None,
-        };
-        let ty = |e: &Expr| match e {
-            Expr::Identifier(i) => table.and_then(|t| t.temporal_type(&i.value)).unwrap_or(253),
-            _ => 253,
-        };
-        s.projection
-            .iter()
-            .map(|item| match item {
-                SelectItem::ExprWithAlias { alias, expr } => Some((alias.value.clone(), ty(expr))),
-                SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => Some((i.value.clone(), ty(e))),
-                SelectItem::UnnamedExpr(e) => Some((e.to_string(), ty(e))),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default()
+        self.result_columns(q)
     }
 }
