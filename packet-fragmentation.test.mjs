@@ -26,7 +26,7 @@ test("binary repeat can return a 64 MiB value with stable metadata", async () =>
     } finally {
       await connection.end();
     }
-  }));
+  }, { executable }));
 
 test("classic protocol continues prepared parameter and result packets", async () =>
   withServer(async (server) => {
