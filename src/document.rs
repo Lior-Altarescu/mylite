@@ -344,7 +344,7 @@ pub(super) fn json_table(source: Cell, root: &Literal, cols: &[JsonTableColumn])
     }
     Ok(Table::virtual_table(&names, rows))
 }
-fn merge_patch(v: &mut Value, patch: Value) {
+pub(super) fn merge_patch(v: &mut Value, patch: Value) {
     if let Value::Object(m) = patch {
         if !v.is_object() {
             *v = json!({})
@@ -358,5 +358,26 @@ fn merge_patch(v: &mut Value, patch: Value) {
         }
     } else {
         *v = patch
+    }
+}
+
+// MySQL exposes JSON as spaced text with object keys ordered by byte length,
+// then lexicographically. This matters for text projections of JSON columns.
+pub(super) fn mysql_text(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_unstable_by_key(|(key, _)| (key.len(), *key));
+            let fields = entries
+                .into_iter()
+                .map(|(key, v)| format!("{}: {}", json!(key), mysql_text(v)))
+                .collect::<Vec<_>>();
+            format!("{{{}}}", fields.join(", "))
+        }
+        Value::Array(items) => {
+            let items = items.iter().map(mysql_text).collect::<Vec<_>>();
+            format!("[{}]", items.join(", "))
+        }
+        scalar => scalar.to_string(),
     }
 }

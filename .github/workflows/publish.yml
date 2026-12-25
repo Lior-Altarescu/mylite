@@ -73,6 +73,10 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           test "$(node -p 'process.platform + "-" + process.arch')" = "$PLATFORM"
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/build"
+          if [[ "$PLATFORM" == win32-* ]]; then
+            export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$USERPROFILE=/build"
+          fi
           cargo build --release --locked --manifest-path wire/Cargo.toml --target-dir target
           exe=mylite-wire
           if [[ "$PLATFORM" == win32-* ]]; then exe+=.exe; fi
@@ -100,7 +104,7 @@ jobs:
       - run: |
           rustup target add wasm32-unknown-unknown
           cargo install wasm-bindgen-cli --version 0.2.100 --locked
-          sh build.sh
+          RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME=/build" sh build.sh
           npm test
       - uses: actions/upload-artifact@v4
         with:
@@ -138,6 +142,7 @@ jobs:
           npm run test:server
           node .github/scripts/release-readme.mjs
           npm pack --ignore-scripts
+          node .github/scripts/check-package.mjs mylitedb-*.tgz
           tar -xOf mylitedb-*.tgz package/README.md | cmp - README.md
           npm publish mylitedb-*.tgz --ignore-scripts --dry-run --access public --tag "$CHANNEL"
       - uses: actions/upload-artifact@v4

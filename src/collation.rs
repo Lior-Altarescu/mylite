@@ -1,4 +1,12 @@
+mod derivation;
+mod literals;
+mod single_byte;
+pub(crate) fn single_byte(name: &str) -> bool {
+    single_byte::charset(name).is_some()
+}
 use super::*;
+pub(crate) use derivation::*;
+pub(crate) use literals::{conversion_mode, convert, introduced_text};
 use std::cmp::Ordering;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use Cell::*;
@@ -9,32 +17,43 @@ thread_local! {
 pub(super) fn begin_statement(mode: Option<&'static str>) {
     CONNECTION.set(mode.unwrap_or(DEFAULT));
 }
+pub(super) const SUPPORTED: &[&str] = &[
+    DEFAULT,
+    "utf8mb4_unicode_ci",
+    "utf8mb4_bin",
+    "utf8mb4_0900_bin",
+    "utf8mb4_0900_as_ci",
+    "utf8mb4_0900_as_cs",
+    "utf8mb4_general_ci",
+];
 pub(super) fn resolve(name: &str) -> Result<&'static str> {
-    [
-        DEFAULT,
-        "utf8mb4_unicode_ci",
-        "utf8mb4_bin",
-        "utf8mb4_0900_bin",
-        "utf8mb4_0900_as_ci",
-        "utf8mb4_0900_as_cs",
-        "utf8mb4_general_ci",
-    ]
-    .into_iter()
-    .find(|m| m.eq_ignore_ascii_case(name))
-    .ok_or_else(|| format!("1273 HY000 Unknown collation: '{name}'"))
+    SUPPORTED
+        .iter()
+        .copied()
+        .find(|m| m.eq_ignore_ascii_case(name))
+        .ok_or_else(|| format!("1273 HY000 Unknown collation: '{name}'"))
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Label {
     pub raw: String,
+    pub encoded: Option<std::sync::Arc<[u8]>>,
     pub collation: String,
     key: String,
 }
 impl Label {
+    fn refresh_key(&mut self) {
+        if let Some(key) =
+            single_byte::key(&self.raw, &self.collation, self.encoded.as_deref(), true)
+        {
+            self.key = key;
+        }
+    }
     pub fn make(raw: String, collation: &str) -> Cell {
         let key = fold(&raw, collation, true);
         Collated(Self {
             raw,
+            encoded: None,
             key,
             collation: collation.into(),
         })
@@ -57,11 +76,17 @@ impl PartialOrd for Label {
     }
 }
 fn fold(s: &str, mode: &str, pad: bool) -> String {
+    if let Some(key) = single_byte::key(s, mode, None, pad) {
+        return key;
+    }
     let s = if pad && !mode.contains("0900") && mode != "binary" {
         s.trim_end_matches(' ')
     } else {
         s
     };
+    if mode == "utf8mb3_tolower_ci" {
+        return s.to_lowercase();
+    }
     if mode.ends_with("_as_cs") {
         return s.nfc().collect();
     }
@@ -87,6 +112,11 @@ fn fold(s: &str, mode: &str, pad: bool) -> String {
             .filter(|&c| !is_combining_mark(c))
             .collect::<String>()
             .replace('ς', "σ");
+        if mode == "utf8mb3_general_ci" {
+            // Legacy general_ci compares single-character uppercase weights.
+            // For example, ASCII letters sort before an underscore.
+            return base.replace('ß', "s").to_uppercase();
+        }
         if mode == "utf8mb4_general_ci" {
             return base.replace('ß', "s");
         }
@@ -114,13 +144,26 @@ impl Cell {
     pub(crate) fn with_mode(&self, mode: &str) -> Cell {
         match self {
             Text(s) => Label::make(s.clone(), mode),
-            Collated(v) => Label::make(v.raw.clone(), mode),
+            Collated(v) => {
+                let mut result = Label::make(v.raw.clone(), mode);
+                if let Collated(label) = &mut result {
+                    label.encoded.clone_from(&v.encoded);
+                    if v.encoded.is_some()
+                        && mode.split('_').next() == v.collation.split('_').next()
+                    {
+                        label.refresh_key();
+                    }
+                }
+                result
+            }
             _ => self.clone(),
         }
     }
 }
 pub(super) fn pair(a: Cell, b: Cell) -> (Cell, Cell) {
     match (&a, &b) {
+        (Bytes(_), Text(t)) => (a, Bytes(t.as_bytes().to_vec())),
+        (Text(t), Bytes(_)) => (Bytes(t.as_bytes().to_vec()), b),
         (Text(_), Text(_)) => {
             let mode = CONNECTION.get();
             (a.with_mode(mode), b.with_mode(mode))

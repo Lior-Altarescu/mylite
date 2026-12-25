@@ -13,9 +13,19 @@ mylitedb is a Rust database for automated tests. The same engine runs inside Nod
 
 [Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [TCP and replication](#tcp-and-replication) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylitedb/releases)
 
-> **[mylitedb 0.1.0-rc.8](https://github.com/Lior-Altarescu/mylitedb/releases/tag/v0.1.0-rc.8)** · npm `next`
+> **[mylitedb 0.1.0-rc.9](https://github.com/Lior-Altarescu/mylitedb/releases/tag/v0.1.0-rc.9)** · npm `next`
 >
 > mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
+
+### New in rc.9
+
+- Compare query results with `INTERSECT` and `EXCEPT`. Use `ALL` to preserve duplicate counts.
+- Test migrations with grouped column additions, invisible columns and unique prefix indexes.
+- Assign default roles when creating users and test privilege boundaries with `ROLE_ADMIN` and `SYSTEM_USER`.
+- Convert text across 25 single-byte character sets and compare values using 39 single-byte collation weight tables.
+- Stop a replica before or after a GTID boundary and replay `ENUM` and `SET` row changes from MySQL.
+
+See the [compatibility roadmap](docs/mysql-roadmap.md) for tested behavior and remaining gaps.
 
 **Breaking change in rc.6** · Update Node.js imports and constructor calls to `MyLiteDB`. In browsers, use `initMyLiteDB`. The previous export names have been removed.
 
@@ -30,7 +40,7 @@ npm install -D mylitedb
 The default install follows `latest`. Use `mylitedb@next` for the preview channel. Pin the exact version below to keep test runs reproducible as the tags move.
 
 ```sh
-npm install --save-dev --save-exact mylitedb@0.1.0-rc.8
+npm install --save-dev --save-exact mylitedb@0.1.0-rc.9
 ```
 
 The package name is `mylitedb` in both environments. Use `mylitedb/browser` for browser imports.
@@ -165,7 +175,7 @@ test('a rolled-back sale never becomes visible to another session', t => {
 | [Persistent row and index trees](src/table.rs) | A fork shares existing nodes. A write copies the paths it changes. | Long-lived forks retain older nodes. |
 | [Statement execution on a draft](src/lib.rs) | A failed multi-row insert leaves the previous rows and indexes intact. | Cross-table constraint checks can add work to a write. |
 | [Transaction snapshots and savepoints](src/transaction.rs) | Rollback restores earlier tree roots. Disjoint writes can merge at commit. | Snapshot timing and conflict handling differ from InnoDB. |
-| [Compiled procedure steps](src/program/procedure.rs) | Each call gets fresh local values. Conditional branches and loops reuse parsed expressions. | Integer parameters and a 100,000-step limit bound the current implementation. |
+| [Compiled procedure steps](src/program/procedure.rs) | Each call gets fresh local values. Conditional branches and loops reuse parsed expressions. | Parameters support integers, decimals, text and temporal types. Each call has a 100,000-step limit. |
 | [One engine owner for socket clients](wire/src/main.rs) | Separate client connections can contend for row locks. The server detects two-writer deadlocks. | SQL execution is serialized. This design targets deterministic tests. |
 
 ### A bug the comparison tests caught
@@ -190,7 +200,7 @@ MySQL **8.4** is the minimum. The available profiles are `8.4`, `9.7`, `26.7` an
 Starting with rc.8, the npm package includes native test servers for Linux and macOS on x64 and arm64, plus Windows x64. Install `mysql2` alongside the package for the Node server helpers. The embedded and browser APIs still work without a driver.
 
 ```sh
-npm install --save-dev mylitedb@0.1.0-rc.8 mysql2
+npm install --save-dev mylitedb@0.1.0-rc.9 mysql2
 ```
 
 Start a server on an available loopback port. Supply the returned connection options to the same client your application uses.
@@ -287,7 +297,9 @@ await withCluster(async (cluster) => {
 
 `partition()` interrupts replication traffic while leaving SQL connections available for assertions. `crash()` closes the node's client connections and discards open transactions. Both nodes live in one process, which retains committed data for restart.
 
-The helpers stop the native process even when the callback throws. For suite hooks, use the [server and cluster API](GUIDE.md#tcp-test-servers). Replication uses an in-memory log of committed snapshots. Real MySQL remains necessary for binary log interoperability, crash recovery and network partitions.
+You can also [connect independently started servers by SQL](GUIDE.md#replication-between-test-servers) within one Node process. Give each server an alias for `SOURCE_HOST` and use its loopback `connectionOptions` for client connections.
+
+The helpers stop their servers even when the callback throws. For suite hooks, use the [server and cluster API](GUIDE.md#tcp-test-servers). Replication uses an in-memory log of committed snapshots. The server can [stream table changes and committed rows](GUIDE.md#exporting-committed-row-events) to a local MySQL replica or `mysqlbinlog` with `binlog: true`. Replicas can resume by GTID or file position. Row capture includes decimals, fractional timestamps, binary data and JSON documents. The stream also includes supported view, routine and trigger definitions. Account export requires `binlogAccounts: true` and includes sensitive password verifiers. Use it only with disposable test credentials. Use [applyBinlog](GUIDE.md#importing-a-closed-mysql-row-log) to import a closed MySQL row log into matching fixtures. For a running MySQL source, [pull or follow row changes](GUIDE.md#following-a-running-mysql-source) by file position or GTID set, including tagged transactions. A [named checkpoint](GUIDE.md#saving-a-checkpoint-on-the-target) resumes imports after a simulated target restart. Use [preserveGtid](GUIDE.md#relaying-source-gtids) to forward tagged and untagged source transactions to downstream replicas. Opt into [additive migrations](GUIDE.md#replaying-additive-migrations) with `ddlSchema`. Use real MySQL for durable relay logs, crash recovery and network partitions.
 
 ## Performance
 
@@ -322,14 +334,15 @@ The [differential suite](standalone.sh) runs statements against mylitedb and fre
 
 | Local comparison | MySQL 8.4.10 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
 | --- | ---: | ---: | ---: | ---: |
-| DDL and SQL comparisons | 399/399 | 399/399 | 399/399 | 399/399 |
+| SQL and protocol scenarios | 1,449/1,449 | 1,449/1,449 | 1,449/1,449 | 1,449/1,449 |
 | Account, global and catalog checks | 79/79 | 79/79 | 79/79 | 79/79 |
 | [Prepared GTID and application checks](workload-live.mjs) | 952/952 | 952/952 | 952/952 | 952/952 |
-| Concurrent reads, writes and lock waits | 7/7 | 7/7 | 7/7 | 7/7 |
+| Concurrent reads, writes and lock waits | 85/85 | 85/85 | 85/85 | 85/85 |
+| Replica state, topology and rows | 58/58 | 58/58 | 58/58 | 58/58 |
 | mysql2 protocol and session checks | 51/51 | 51/51 | 51/51 | 51/51 |
 | Scalar values | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 |
 
-The [replication comparison](cluster-live.mjs) also ran against a source and replica on each version. It compared committed rows and server state during rollback, pause, catch-up and savepoint recovery. It also checked GTID wait timeouts and successful execution after restart.
+The [replication comparison](cluster-live.mjs) also ran against a source and replica on each version. It compared committed rows and server state during rollback, pause, catch-up and savepoint recovery. It also checked GTID wait timeouts, stopping immediately before and after a specified transaction, and successful execution after restart.
 
 The [client suite](integration/orm.mjs) runs CRUD through four ORMs. It applies a Prisma migration twice and checks that the second pass preserves data and leaves exactly one history record. It also covers TypeORM synchronization and migration reversal, two Drizzle migrations, Sequelize associations and schema changes, and rollback through Prisma and Sequelize.
 
@@ -352,8 +365,8 @@ node bench.mjs
 
 ## Security and distribution
 
-Use trusted SQL and synthetic data. TCP binds to 127.0.0.1 with a generated password by default. Use synthetic credentials because the test server has no TLS. The optional Unix socket accepts passwordless connections and relies on private directory permissions. Keep it accessible only to the test user. The embedded API starts no listener.
+Use trusted SQL and synthetic data. TCP binds to 127.0.0.1 with a generated password by default. Use synthetic credentials. TCP defaults to plaintext and supports [opt-in TLS](GUIDE.md#tls-for-local-tests). The optional Unix socket accepts passwordless connections and relies on private directory permissions. Keep it accessible only to the test user. The embedded API starts no listener.
 
-Install the embedded API from [npm](https://www.npmjs.com/package/mylitedb). [GitHub Releases](https://github.com/Lior-Altarescu/mylitedb/releases) provide versioned archives and SHA256SUMS. Download the checksums alongside either archive and run `sha256sum -c SHA256SUMS --ignore-missing`. Release checks cover credentials, personal email addresses, certificates and local paths in source files and compiled assets.
+Install the embedded API from [npm](https://www.npmjs.com/package/mylitedb). [GitHub Releases](https://github.com/Lior-Altarescu/mylitedb/releases) provide versioned source archives. The npm release workflow builds native binaries and WebAssembly from the tagged source and checks the packaged README before publishing.
 
 [MIT license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.txt) · [sql-ddl-kit license](SQL-DDL-KIT-LICENSE.txt) · [Build and verify](GUIDE.md#verification-and-builds)

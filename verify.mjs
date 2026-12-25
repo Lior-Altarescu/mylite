@@ -11,12 +11,14 @@ const run = (file, ...args) =>
   });
 for (const file of [
   "test.mjs",
+  "binary-embedded.test.mjs",
   "exports.test.mjs",
   "file.test.mjs",
   "relational.test.mjs",
   "transactions.test.mjs",
   "kit.test.mjs",
   "ddl.test.mjs",
+  "ddl-migrations.test.mjs",
   "table-changes.test.mjs",
   "partitions.test.mjs",
   "advanced.test.mjs",

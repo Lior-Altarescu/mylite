@@ -1,10 +1,11 @@
+import { selectedReleases } from "./differential/releases.mjs";
 // Run only against the disposable, private sockets from standalone.sh.
 import { resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { MyLiteDBServer } from "mylitedb/server";
 const { default: mysql } = await import(resolve(process.argv[3]));
-for (const release of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
+for (const release of selectedReleases()) {
   const version = release.slice(0, release.lastIndexOf("."));
   const server = await MyLiteDBServer.start({
     version,

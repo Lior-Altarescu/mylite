@@ -3,7 +3,14 @@ use super::*;
 use std::collections::BTreeMap;
 type Set = BTreeMap<String, Vec<(u64, u64)>>;
 const BAD: &str = "1772 HY000 Malformed GTID set";
-fn parse(s: &str) -> Result<Set> {
+#[cfg(not(target_arch = "wasm32"))]
+pub fn subtract_gtid_sets(a: String, b: String) -> Result<String> {
+    match calculate("GTID_SUBTRACT", &[Cell::Text(a), Cell::Text(b)])? {
+        Cell::Text(v) => Ok(v),
+        _ => Err(BAD.into()),
+    }
+}
+pub fn parse(s: &str) -> Result<Set> {
     let mut out = Set::new();
     if s.trim().is_empty() {
         return Ok(out);
@@ -120,7 +127,9 @@ pub(super) fn calculate(name: &str, values: &[Cell]) -> Result<Cell> {
     })
 }
 
-// The wire owner retries a suspended scalar query after replication progresses.
+// The wire owner retries both waits independently of innodb_lock_wait_timeout.
+// Interrupting SET GTID_NEXT returns a different error from a scalar wait.
+pub const CLAIM_PENDING: &str = "Internal GTID assignment pending";
 pub const PENDING: &str = "Internal GTID wait pending";
 impl Database {
     pub fn set_wait_elapsed(&mut self, elapsed: Option<std::time::Duration>) {
@@ -157,5 +166,98 @@ impl Database {
             return Ok(Cell::Num(1));
         }
         Err(PENDING.into())
+    }
+}
+
+// The lease is held by the session, never by a committed table snapshot.
+// Disconnection and COM_RESET_CONNECTION release it without an explicit SQL rollback.
+#[derive(Clone)]
+pub(super) enum Assignment {
+    Owned(std::rc::Rc<u32>),
+    Duplicate,
+    Spent,
+    Committed,
+}
+#[derive(Clone)]
+pub(super) struct Explicit {
+    pub sid: String,
+    pub sequence: u64,
+    pub state: Assignment,
+}
+impl Explicit {
+    pub fn consumed_error(&self) -> String {
+        format!("1837 HY000 When @@SESSION.GTID_NEXT is set to a GTID, you must explicitly set it to a different value after a COMMIT or ROLLBACK. Current @@SESSION.GTID_NEXT is '{}'.",self.text())
+    }
+    pub fn text(&self) -> String {
+        format!("{}:{}", self.sid, self.sequence)
+    }
+}
+pub(super) fn single(value: &str) -> Result<(String, u64)> {
+    let invalid = || format!("1774 HY000 Malformed GTID specification '{value}'.");
+    let parts: Vec<_> = value.trim().split(':').map(str::trim).collect();
+    let valid = match parts.as_slice() {
+        [_, _] => true,
+        [_, tag, _] => tag.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'),
+        _ => false,
+    };
+    if !valid || !parts.last().unwrap().bytes().all(|c| c.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let mut set = parse(&parts.join(":")).map_err(|_| invalid())?;
+    let (sid, ranges) = set.pop_first().ok_or_else(invalid)?;
+    Ok((sid, ranges[0].0))
+}
+impl Database {
+    pub fn take_explicit_commit(&mut self) -> Option<(String, u64)> {
+        let id = self.explicit.as_mut()?;
+        if !matches!(id.state, Assignment::Committed) {
+            return None;
+        }
+        id.state = Assignment::Spent;
+        Some((id.sid.clone(), id.sequence))
+    }
+    pub(super) fn check_sql_prepare_state(&self) -> Result<()> {
+        if let Some(id) = self
+            .explicit
+            .as_ref()
+            .filter(|id| matches!(id.state, Assignment::Spent | Assignment::Committed))
+        {
+            return Err(id.consumed_error());
+        }
+        Ok(())
+    }
+
+    pub fn check_gtid_assignment(&mut self, purged: bool) -> Result<()> {
+        if let Some(id) = self
+            .explicit
+            .as_mut()
+            .filter(|id| matches!(id.state, Assignment::Owned(_)))
+        {
+            id.state = Assignment::Spent;
+            if purged {
+                return Err(format!("3138 HY000 Variable gtid_purged cannot be changed by a client that owns a GTID. The client owns {}. Ownership is released on COMMIT or ROLLBACK.",id.text()));
+            }
+            return Err(format!("1790 HY000 @@SESSION.GTID_NEXT cannot be changed by a client that owns a GTID. The client owns {}. Ownership is released on COMMIT or ROLLBACK.",id.text()));
+        }
+        Ok(())
+    }
+    pub(super) fn assign_explicit(&mut self, sid: String, sequence: u64) -> Result<()> {
+        let mut id = Explicit {
+            sid,
+            sequence,
+            state: Assignment::Duplicate,
+        };
+        if !self.already_executed(&id)? {
+            id.state = Assignment::Owned(self.claim_gtid(id.text())?);
+        }
+        self.explicit = Some(id);
+        self.gtid_tag = None;
+        Ok(())
+    }
+    pub(super) fn already_executed(&self, id: &Explicit) -> Result<bool> {
+        let executed = self
+            .variable("@@global.gtid_executed")
+            .ok_or("3062 HY000 GTID mode is off")?;
+        Ok(calculate("GTID_SUBSET", &[Cell::Text(id.text()), executed])? == Cell::Num(1))
     }
 }

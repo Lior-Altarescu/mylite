@@ -1,3 +1,4 @@
+import { selectedReleases } from "./differential/releases.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import assert from "node:assert/strict";
@@ -5,7 +6,7 @@ import { resolve } from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 const { default: mysql } = await import(resolve(process.argv[3]));
-for (const v of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
+for (const v of selectedReleases()) {
   const dir = await mkdtemp("/tmp/mylite-wire-");
   const server = spawn(
     resolve(process.argv[4]),

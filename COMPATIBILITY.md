@@ -1,6 +1,23 @@
 # mylitedb compatibility report
 
-The supported profiles are MySQL 8.4, 9.7, 26.7 and 26.10. Full MySQL compatibility remains open. Earlier release reports below retain their original scope.
+MySQL 8.4 is the minimum supported version. The available profiles are 8.4, 9.7, 26.7 and 26.10. The engine implements a subset of MySQL. Earlier release reports below retain their original scope.
+
+See the [MySQL compatibility roadmap and live test runner](docs/mysql-roadmap.md) for current work beyond rc.8.
+
+## rc.8 feedback follow-up
+
+The rebuilt Linux x64 server matched MySQL Community Server 8.4.10 on 79 server checks, 952 prepared GTID and application checks, seven concurrency checks and the two-server replication scenario. This run used the 8.4.10 cases from `server-live.mjs`, `workload-live.mjs`, `concurrency-live.mjs` and `cluster-live.mjs`. The other three profiles were exercised locally with native and WASM tests. This run did not repeat the live comparisons for those versions.
+
+Run `npm run test:server` against the rebuilt native server and `npm test` against the rebuilt WASM package. Run `cargo test --release --locked` for the Rust regressions. The original downstream 33-test validation job and its `repro.mjs` were unavailable. The tests here reproduce individual reported patterns.
+
+| Report items | Coverage and limits |
+| --- | --- |
+| A1 | Opt-in mysql2 text batches return ordered results and stop on error. Prepared statements remain single-statement. |
+| E1–E5, E8–E9 | Composite and filtered joins, left-side preservation, USING, comma joins, schema aliases, automatic timestamps, TRIGGER grants and catalog metadata. COMPRESSED is a reported row format without physical compression. |
+| E6–E7 | An explicitly empty password works on loopback. The requested 8.0 profile is outside the supported range. |
+| B1–B4, A5 | [Local replication](GUIDE.md#replication-between-test-servers) with aliases, chains, failover, co-primary pairs and log resets. The co-primary consumes one replica slot. |
+| A2–A4, A6 | Persisted settings live in memory. KILL QUERY interrupts pending waits. Session max_execution_time is stored without enforcement. Conflicting table locks fail immediately. ANALYZE returns status without collecting statistics. |
+| C1–C2 | [Reference probes](docs/compatibility-probes.md) cover read-only error precedence and legacy client authentication. MySQL 8.4.10 returned 1142 when writable and 1290 when read-only. Both servers returned 1251 (08004) to mysql@2.18.1. Use mysql2 for SHA-2 authentication. |
 
 ## Server and cluster comparisons
 
@@ -15,7 +32,7 @@ node cluster-live.mjs /path/to/mysql-installations
 
 The replication comparison starts fresh MySQL pairs on loopback. It checks visible rows, the connected replica count and replica thread status across a pause, rollback, savepoint and restart. The separate [native tests](server-integration.test.mjs) cover account rotation, prepared access after revocation, promotion, divergence and cleanup.
 
-The Rust cluster serializes writes in one process and applies committed snapshots in order. Positions and transaction identifiers describe this local log. Once all nodes share a committed prefix, the server frees its snapshot history and retains transaction counters. Stopped, delayed and divergent nodes can still accumulate history until they catch up or are reseeded. A divergent prefix stops replication to protect local writes. The cluster has no MySQL binlog codec, disk recovery, automatic election, remote channels or cross-process replication. Performance and information schema views expose selected columns. Use this for trusted local tests with synthetic data.
+The Rust cluster serializes writes in one process and applies committed snapshots in order. Positions and transaction identifiers describe this local log. Once all nodes share a committed prefix, the server frees its snapshot history and retains transaction counters. Stopped, delayed and divergent nodes can still accumulate history until they catch up or are reseeded. A divergent prefix stops replication to protect local writes. The current source also supports [live and finite binary log exports](GUIDE.md#exporting-committed-row-events) for selected row types including decimal, temporal, binary, JSON and point values. A replica can create tables from the captured DDL. Tables created before capture must match on both sides. A MySQL replica can follow the stream by GTID or file position. Captured views, triggers and routines require matching definer accounts on the receiving server. Synthetic users, roles and grants can be exported with `binlogAccounts: true`. The resulting files contain password verifiers. The Node API can [poll a MySQL source](GUIDE.md#following-a-running-mysql-source) for supported numeric, temporal, text, binary and JSON row changes using a file or GTID cursor, including tagged intervals. Named cursors survive simulated restarts. [GTID relay](GUIDE.md#relaying-source-gtids) can preserve the UUID, optional tag and sequence of imported transactions. Opt-in [schema replay](GUIDE.md#replaying-additive-migrations) supports simple database, table and index creation and adding a column. TCP sessions can tag local commits with `SET GTID_NEXT='AUTOMATIC:tag'`. TCP sessions also accept explicit local and foreign GTIDs for supported DML, DDL, account changes and procedure writes. Text queries, SQL-level prepared statements and binary prepared statements can seed snapshot history with `SET GLOBAL gtid_purged`. Reusing a successful prepared assignment can commit pending changes before checking the new set. Native external SQL channels, disk recovery and automatic election remain open. Performance and information schema views expose selected columns. Use this for trusted local tests with synthetic data.
 
 ## Phases 73–78
 
@@ -123,7 +140,7 @@ All earlier comparison groups ran again, including the 92 SQL cases from rc.2, 1
 ### Boundaries of the new behavior
 
 - A single-table locking read sorts by ordinary columns before applying LIMIT. The engine tracks matched row IDs. InnoDB can lock additional index ranges, gaps and rows visited by an execution plan. Repeatable reads take a snapshot at transaction start. A concurrent change may cause a stale-snapshot error.
-- Procedures accept integer parameters and locals. Output arguments must be session variables. Control flow is bounded to 100,000 execution steps. Cursors, condition handlers, nested declarations, general variable expressions, multiple result sets and full MySQL error recovery are incomplete. A failing CALL can undo earlier writes in the procedure.
+- Procedures accept integer, decimal, text and temporal parameters and locals. Use session variables for outputs or negotiate CLIENT_PS_MULTI_RESULTS for binary output bindings. The wire protocol returns successive SELECT results. A failing CALL preserves earlier successful writes, which remain subject to rollback inside an explicit transaction. Control flow is bounded to 100,000 execution steps. Cursor handling, handlers, nested declarations and error recovery remain incomplete. See the [routine guide](GUIDE.md#calling-an-integer-procedure).
 - Calendar arithmetic counts complete months, years and quarters. Named time zones, permissive invalid dates, fractional time conversions and many format directives remain incomplete.
 - The previous [write, metadata and protocol limitations](#remaining-differences) still apply. In rc.3 mylitedb supported a single application schema and a subset of server behavior. A passing suite establishes agreement on the exercised cases only.
 

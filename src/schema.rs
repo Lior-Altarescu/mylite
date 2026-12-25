@@ -23,6 +23,70 @@ pub(super) fn parent(schema: &str, name: &ObjectName) -> Result<String> {
     ))
 }
 impl Database {
+    pub(super) fn schema_defaults(&self, name: &str) -> (String, String) {
+        self.schema_defaults
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| ("utf8mb4".into(), collation::DEFAULT.into()))
+    }
+    pub(super) fn define_schema(
+        &mut self,
+        n: &ObjectName,
+        optional: bool,
+        options: &syntax::Options,
+    ) -> Result<Value> {
+        let name = &single(n)?.value;
+        require(
+            !name.is_empty() && !name.contains('\0') && name.chars().count() <= 64,
+            "1102 42000 Incorrect database name",
+        )?;
+        let exists = name == DEFAULT || self.schemas.contains(name);
+        if options.schema_alter {
+            require(exists, "1049 42000 Unknown database")?;
+        } else if exists || name == "information_schema" {
+            require(optional, "1007 HY000 Database exists")?;
+            return Ok(json!({"affectedRows":1}));
+        }
+        // Validate both options before publishing either the schema or its defaults.
+        if options.schema_charset.is_some() || options.schema_collation.is_some() {
+            let collation = options
+                .schema_collation
+                .as_deref()
+                .map(str::to_ascii_lowercase);
+            let explicit = match collation.as_deref() {
+                Some(c @ ("latin1_swedish_ci" | "ascii_general_ci" | "utf8mb3_general_ci")) => {
+                    Some(c)
+                }
+                Some(c) => Some(collation::resolve(c)?),
+                None => None,
+            };
+            let charset = options
+                .schema_charset
+                .as_deref()
+                .or_else(|| explicit.and_then(|c| c.split_once('_').map(|(cs, _)| cs)))
+                .unwrap_or("utf8mb4")
+                .to_ascii_lowercase();
+            let default = match charset.as_str() {
+                "utf8mb4" => collation::DEFAULT,
+                "utf8" | "utf8mb3" => "utf8mb3_general_ci",
+                "latin1" => "latin1_swedish_ci",
+                "ascii" => "ascii_general_ci",
+                _ => return Err(format!("1115 42000 Unknown character set: '{charset}'")),
+            };
+            let canonical = explicit.unwrap_or(default);
+            require(
+                canonical.split('_').next() == default.split('_').next(),
+                "1253 42000 COLLATION is not valid for CHARACTER SET",
+            )?;
+            self.schema_defaults
+                .insert_mut(name.clone(), (charset, canonical.into()));
+        }
+        if options.schema_alter {
+            return Ok(json!({"affectedRows":0}));
+        }
+        self.schemas.insert_mut(name.clone());
+        Ok(json!({"affectedRows":1}))
+    }
     pub(super) fn schema(&self) -> &str {
         self.selected.as_deref().unwrap_or(DEFAULT)
     }
@@ -49,6 +113,7 @@ impl Database {
     }
     pub fn use_schema(&mut self, name: &str) -> Result<()> {
         if name.eq_ignore_ascii_case("information_schema") {
+            self.server.select_scope_schema(name);
             self.catalog = Some("information_schema".into());
             return Ok(());
         }
@@ -56,22 +121,10 @@ impl Database {
             name == DEFAULT || self.schemas.contains(name),
             "1049 42000 Unknown database",
         )?;
+        self.server.select_scope_schema(name);
         self.selected = Some(name.into());
         self.catalog = None;
         Ok(())
-    }
-    pub(super) fn create_schema(&mut self, n: &ObjectName, optional: bool) -> Result<Value> {
-        let name = &single(n)?.value;
-        require(
-            !name.is_empty() && !name.contains('\0') && name.chars().count() <= 64,
-            "1102 42000 Incorrect database name",
-        )?;
-        if name == DEFAULT || name == "information_schema" || self.schemas.contains(name) {
-            require(optional, "1007 HY000 Database exists")?;
-            return Ok(json!({"affectedRows":1}));
-        }
-        self.schemas.insert_mut(name.clone());
-        Ok(json!({"affectedRows":1}))
     }
     pub(super) fn drop_schema(&mut self, n: &ObjectName, optional: bool) -> Result<Value> {
         let name = &single(n)?.value;
@@ -84,9 +137,15 @@ impl Database {
         }
         self.check_drop_schema(name)?;
         self.schemas.remove_mut(name);
+        self.schema_defaults.remove_mut(name);
         for (key, _) in self.procedures.clone().iter() {
             if parts(key).0 == name {
                 self.procedures.remove_mut(key);
+            }
+        }
+        for (key, _) in self.events.clone().iter() {
+            if parts(key).0 == name {
+                self.events.remove_mut(key);
             }
         }
         for (key, _) in self.triggers.clone().iter() {

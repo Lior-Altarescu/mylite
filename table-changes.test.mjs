@@ -70,6 +70,50 @@ for (const version of ["8.4", "9.7", "26.7", "26.10"]) {
   );
   sql("ALTER TABLE ddl_controls DROP COLUMN flag, ALGORITHM=COPY, LOCK=SHARED");
   assert.equal(scalar("SELECT v FROM ddl_controls WHERE id=1"), 42);
+  db.exec("CREATE TABLE ix_swap(id INT PRIMARY KEY,a INT,b INT,UNIQUE KEY x(a) INVISIBLE,KEY y(b)); INSERT INTO ix_swap VALUES(1,2,3)");
+  assert.throws(() => sql("ALTER TABLE ix_swap RENAME INDEX x TO z, RENAME INDEX z TO w"));
+  sql("ALTER TABLE ix_swap RENAME KEY x TO y, RENAME KEY y TO x");
+  const keys = sql("SHOW INDEX FROM ix_swap").rows;
+  assert.deepEqual(keys.map(k => [k.Key_name,k.Column_name,k.Visible]), [
+    ["PRIMARY","id","YES"], ["y","a","NO"], ["x","b","YES"],
+  ]);
+  assert.throws(() => sql("INSERT INTO ix_swap VALUES(2,2,4)"));
+  db.exec("CREATE TABLE check_migration(n INT, CONSTRAINT positive CHECK(n>0) NOT ENFORCED, CONSTRAINT small_n CHECK(n<10)); INSERT INTO check_migration VALUES(-1),(NULL)");
+  assert.throws(() => sql("ALTER TABLE check_migration DROP CHECK small_n, ALTER CHECK positive ENFORCED"));
+  assert.throws(() => sql("INSERT INTO check_migration VALUES(10)"));
+  sql("UPDATE check_migration SET n=1 WHERE n=-1");
+  assert.equal(sql("ALTER TABLE check_migration ALTER CONSTRAINT positive ENFORCED").affectedRows, 2);
+  assert.throws(() => sql("INSERT INTO check_migration VALUES(-1)"));
+  sql("ALTER TABLE check_migration DROP CHECK positive, DROP CHECK small_n");
+  sql("INSERT INTO check_migration VALUES(-1),(10)");
+  db.exec(`
+    CREATE TABLE owner_fk(id INT PRIMARY KEY);
+    CREATE TABLE item_fk(ref INT, FOREIGN KEY(ref) REFERENCES owner_fk(id) ON UPDATE CASCADE);
+    INSERT INTO owner_fk VALUES(1);
+    INSERT INTO item_fk VALUES(1);
+  `);
+  assert.throws(() => sql("ALTER TABLE item_fk DROP INDEX ref"));
+  sql("ALTER TABLE owner_fk RENAME COLUMN id TO uid");
+  sql("RENAME TABLE owner_fk TO account_fk");
+  sql("UPDATE account_fk SET uid=3");
+  assert.equal(scalar("SELECT ref FROM item_fk"), 3);
+  assert.equal(scalar(`SELECT REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
+    WHERE TABLE_NAME='item_fk' AND REFERENCED_TABLE_NAME='account_fk'`), "uid");
+  db.exec(`
+    SET @old_checks=@@foreign_key_checks, FOREIGN_KEY_CHECKS=0;
+    SET @old_unique=@@unique_checks, UNIQUE_CHECKS=0;
+    INSERT INTO item_fk VALUES(99);
+    PREPARE restore_checks FROM 'SET foreign_key_checks=?, unique_checks=?';
+    EXECUTE restore_checks USING @old_checks,@old_unique;
+    DEALLOCATE PREPARE restore_checks;
+  `);
+  assert.equal(scalar("SELECT @@unique_checks"), 1);
+  assert.equal(scalar("SELECT COUNT(*) FROM item_fk"), 2);
+  assert.throws(() => sql("INSERT INTO item_fk VALUES(99)"));
+  sql("UPDATE account_fk SET uid=4 WHERE uid=3");
+  assert.equal(scalar("SELECT COUNT(*) FROM item_fk WHERE ref=4"), 1);
+  sql("ALTER TABLE item_fk DROP FOREIGN KEY item_fk_ibfk_1");
+  assert.equal(sql("SHOW INDEX FROM item_fk").rows[0].Key_name, "ref");
   branch.close();
   db.close();
   console.log(

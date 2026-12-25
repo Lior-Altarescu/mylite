@@ -1,13 +1,13 @@
 import { launch } from "./tcp.mjs";
 export class MyLiteDBCluster {
   static async start(options = {}) {
-    const n = options.replicas ?? 1;
+    const n = options.replicas ?? (options.nodes ? options.nodes.length - 1 : 1);
     if (n < 1) throw RangeError("Expected at least one replica");
     return new MyLiteDBCluster(await launch(options, n));
   }
   constructor(nodes) {
     this.nodes = nodes;
-    this.primary = nodes[0];
+    this.primary = nodes[nodes[0].owner.primaryIndex ?? 0];
   }
   get replicas() {
     return this.nodes.filter((n) => n !== this.primary);
@@ -35,18 +35,26 @@ export class MyLiteDBCluster {
           r.online ? (await r.query("SHOW REPLICA STATUS"))[0] : undefined,
         ),
       );
-      for (const status of statuses)
+      for (const status of statuses) {
+        if (status?.Last_IO_Errno) throw Error(status.Last_IO_Error);
         if (status?.Last_Errno) throw Error(status.Last_Error);
-      if (
-        statuses.every(
-          (s) =>
-            s?.Replica_SQL_Running === "Yes" &&
-            s.Replica_IO_Running === "Yes" &&
-            s.Exec_Source_Log_Pos >= source.Position &&
-            s.Pending_Transactions === 0,
-        )
-      )
-        return;
+      }
+      // File numbers and offsets are local to each source. A chained
+      // replica may already have applied a transaction from a different file.
+      if (statuses.every(s => s?.Replica_SQL_Running === "Yes" &&
+          s.Replica_IO_Running === "Yes" && s.Pending_Transactions === 0)) {
+        let caughtUp = true;
+        for (const status of statuses) {
+          if (status.Executed_Gtid_Set === source.Executed_Gtid_Set) continue;
+          const [row] = await this.primary.query("SELECT GTID_SUBSET(?, ?) AS ok",
+            [source.Executed_Gtid_Set, status.Executed_Gtid_Set]);
+          if (!row.ok) {
+            caughtUp = false;
+            break;
+          }
+        }
+        if (caughtUp) return;
+      }
       if (Date.now() >= end) throw Error("Replication timeout");
       await new Promise((resolve) => setTimeout(resolve, 10));
     }

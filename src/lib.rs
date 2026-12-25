@@ -1,11 +1,27 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub use table::{changes::RowChanges, wire::LocalLoad};
 mod admin;
+#[cfg(not(target_arch = "wasm32"))]
+pub use admin::storage::ClusterStore;
+#[cfg(not(target_arch = "wasm32"))]
+pub use admin::{PeerCertificate, ReplicationStatus, SourceOptions};
+mod binary;
+#[cfg(not(target_arch = "wasm32"))]
+pub use binary::{unpack_bytes, wire_string};
 mod collation;
 mod diagnostics;
 mod document;
+mod events;
 mod expr;
 mod functions;
 mod gtid;
-pub use gtid::PENDING as GTID_WAIT_PENDING;
+#[cfg(not(target_arch = "wasm32"))]
+mod history;
+#[cfg(not(target_arch = "wasm32"))]
+pub use gtid::{parse as parse_gtid_set, subtract_gtid_sets};
+pub use gtid::{CLAIM_PENDING as GTID_CLAIM_PENDING, PENDING as GTID_WAIT_PENDING};
+#[cfg(not(target_arch = "wasm32"))]
+pub use history::{GroupBlocks, History};
 mod numbers;
 mod online;
 mod prepared;
@@ -13,8 +29,13 @@ mod program;
 mod query;
 mod schema;
 mod session;
+#[cfg(not(target_arch = "wasm32"))]
+pub use session::{LogEncoder, LoggedQuery, PreparedLog};
 mod sets;
 mod syntax;
+mod mysql_dialect;
+use mysql_dialect::MySqlDialect;
+pub use syntax::split_batch;
 mod table;
 mod temporal;
 mod transaction;
@@ -23,7 +44,6 @@ use rpds::RedBlackTreeMap as Tree;
 use serde_json::{json, Value};
 use sqlparser::{
     ast::{Value as Literal, *},
-    dialect::MySqlDialect,
     parser::Parser,
 };
 use table::Table;
@@ -52,35 +72,64 @@ type Result<T> = std::result::Result<T, String>;
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 #[derive(Default, Clone)]
 pub struct Database {
+    #[cfg(not(target_arch = "wasm32"))]
+    table_store: Option<std::rc::Rc<table::snapshot::TableStore>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    import_origin: Option<(String, u64)>,
     server: admin::Server,
-    blocker: Option<u32>,
+    blockers: Vec<u32>,
     wait_elapsed: Option<std::time::Duration>,
     lock_timeout: Option<u32>,
+    explicit: Option<gtid::Explicit>,
+    log_bin_disabled: bool,
+    foreign_checks_disabled: bool,
+    unique_checks_disabled: bool,
+    gtid_tag: Option<String>,
+    week_format: u8,
+    max_execution_time: u32,
+    locked_tables: std::collections::BTreeMap<String, String>,
     advisory: std::cell::OnceCell<session::Advisory>,
     wire_columns: bool,
+    wire_multi_results: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    call_commits: Vec<Database>,
+    #[cfg(not(target_arch = "wasm32"))]
+    failed_call_results: Vec<Value>,
     manual_commit: bool,
     found_rows: bool,
     cache: prepared::Cache,
     shared: Option<session::Session>,
     touched: Vec<(String, u64)>,
+    // Persistent transaction journal, shared by statement drafts and savepoints.
+    #[cfg(not(target_arch = "wasm32"))]
+    row_log: table::changes::RowLog,
+    events: Tree<String, events::Event>,
     triggers: Tree<String, program::Trigger>,
     firing: rpds::RedBlackTreeSet<String>,
-    routines: Tree<String, (usize, Term)>,
+    routines: Tree<String, (program::Signature, Term, program::Security)>,
     procedures: Tree<String, program::Program>,
-    views: Tree<String, Box<Query>>,
+    views: Tree<String, admin::views::View>,
     tables: Tree<String, Table>,
     transaction: Option<transaction::Transaction>,
     temporary: rpds::RedBlackTreeSet<String>,
     selected: Option<String>,
     schemas: rpds::RedBlackTreeSet<String>,
+    schema_defaults: Tree<String, (String, String)>,
     catalog: Option<String>,
     session_id: u32,
     connection_collation: Option<&'static str>,
+    raw_results: bool,
     zone: Option<String>,
-    read_committed: bool,
+    isolation: Option<TransactionIsolationLevel>,
+    transaction_read_only: bool,
+    next_isolation: Option<TransactionIsolationLevel>,
+    next_read_only: Option<bool>,
     mode: Option<String>,
     warnings: Vec<(u16, String)>,
+    function_warnings: std::cell::RefCell<Vec<(u16, String)>>,
     has_error: bool,
+    diag_row_count: i64,
+    diag_record: Option<program::Record>,
     socket: Option<String>,
     relaxed: bool,
     version: Version,
@@ -158,10 +207,15 @@ impl Database {
     pub fn execute(&mut self, sql: &str, args: &[Value]) -> Result<Value> {
         self.query(sql, args, false)
     }
-    fn query(&mut self, sql: &str, args: &[Value], arrays: bool) -> Result<Value> {
+    fn single_command(&self, sql: &str) -> Result<program::Command> {
         let mut stmts = syntax::parse(sql)?;
         require(stmts.len() == 1, "expected one statement")?;
-        let stmt = stmts.pop().unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.capture_ddl(sql, &mut stmts[0]);
+        Ok(stmts.pop().unwrap())
+    }
+    fn query(&mut self, sql: &str, args: &[Value], arrays: bool) -> Result<Value> {
+        let stmt = self.single_command(sql)?;
         // sqlparser normalizes LIMIT offset,count to LIMIT count OFFSET offset.
         // Keep the two positional bindings in the order written by the caller.
         if args.len() >= 2
@@ -187,8 +241,15 @@ impl Database {
         args: &[Value],
         arrays: bool,
     ) -> Result<Value> {
-        if let Some(result) = self.control(&stmt, args) {
+        if let Some(result) = self.control(&stmt, args, options.consistent_snapshot) {
             return result;
+        }
+        // Routine and trigger bodies also enter here without session dispatch.
+        if matches!(
+            stmt,
+            Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)
+        ) {
+            self.require_writable_transaction()?;
         }
         // MySQL commits pending work before non-temporary DDL, even if execution fails.
         if matches!(&stmt,Statement::CreateTable(c) if !c.temporary)
@@ -207,6 +268,10 @@ impl Database {
         {
             require(args.is_empty(), "unexpected DDL parameters")?;
             self.transaction = None;
+            self.require_writable_ddl()?;
+        }
+        if let Statement::Call(f) = stmt {
+            return self.call_procedure(f, &mut args.iter(), arrays);
         }
         let mut params = args.iter();
         // The draft owns only persistent roots until a write. Publish after all validation.
@@ -235,9 +300,13 @@ impl Database {
             )
         })
     }
-    fn edit(&mut self, n: String, f: impl FnOnce(&mut Table) -> Result<Value>) -> Result<Value> {
+    fn edit(
+        &mut self,
+        n: String,
+        f: impl FnOnce(&mut Table, &Self) -> Result<Value>,
+    ) -> Result<Value> {
         let mut t = self.table(&n)?.clone();
-        let result = f(&mut t)?;
+        let result = f(&mut t, self)?;
         self.tables.insert_mut(n, t);
         Ok(result)
     }
@@ -250,34 +319,34 @@ impl Database {
     ) -> Result<Value> {
         require(t.joins.is_empty(), "multi-table write unsupported")?;
         let (mut n, alias) = self.resolve_table(&t.relation)?;
-        let mut filter = filter;
-        if let Some(view) = self.views.get(&n) {
-            let (base, condition) = writable_view(view, schema::parts(&n).0)?;
+        let event = if set.is_some() { "UPDATE" } else { "DELETE" };
+        let view = if self.views.contains_key(&n) {
+            let (base, write) = self.view_target(
+                &n,
+                admin::views::Mutation::Modify {
+                    assignments: set.as_deref(),
+                    filter: filter.as_ref(),
+                },
+            )?;
             n = self.table_key(&base)?;
-            if let Some(test) = condition {
-                filter = Some(if let Some(e) = filter {
-                    Expr::BinaryOp {
-                        left: Box::new(e),
-                        op: BinaryOperator::And,
-                        right: Box::new(test),
-                    }
-                } else {
-                    test
-                });
-            }
-        }
-        self.write_rows(
-            n,
-            if set.is_some() { "UPDATE" } else { "DELETE" },
-            |t, ids, before, d| t.modify(&t.scope(&alias), set, filter, args, ids, before, d),
-        )
+            Some(write)
+        } else {
+            None
+        };
+        self.write_rows(n, event, |t, ids, before, d, _| {
+            let scope = view
+                .as_ref()
+                .map_or_else(|| t.scope(&alias), |v| v.scope(&alias));
+            ids.view = view;
+            t.modify(&scope, set, filter, args, ids, before, d)
+        })
     }
     fn apply(
         &mut self,
         stmt: Statement,
         args: &mut Args,
         arrays: bool,
-        options: syntax::Options,
+        mut options: syntax::Options,
     ) -> Result<Value> {
         if self.catalog.is_some()
             && !matches!(stmt, Statement::Use(_))
@@ -290,20 +359,46 @@ impl Database {
                 charset_name,
                 collation_name,
             } => {
-                require(
-                    charset_name.eq_ignore_ascii_case("utf8mb4"),
-                    "unsupported connection character set",
-                )?;
+                if !charset_name.eq_ignore_ascii_case("utf8mb4") {
+                    if !charset_name.eq_ignore_ascii_case("utf8")
+                        && !include_str!("table/catalog/character_sets.tsv")
+                            .lines()
+                            .skip(1)
+                            .any(|line| {
+                                line.split('\t')
+                                    .next()
+                                    .unwrap()
+                                    .eq_ignore_ascii_case(&charset_name)
+                            })
+                    {
+                        return Err(format!(
+                            "1115 42000 Unknown character set: '{charset_name}'"
+                        ));
+                    }
+                    return Err("unsupported connection character set".into());
+                }
+                if let Some(mode) = &collation_name {
+                    collation::validate_mode(&mode.to_ascii_lowercase(), "utf8mb4")?;
+                }
                 self.connection_collation = collation_name
                     .as_deref()
                     .map(collation::resolve)
                     .transpose()?;
+                self.raw_results = false;
                 Ok(json!({"affectedRows":0}))
             }
             Statement::SetNamesDefault {} => {
+                self.raw_results = false;
                 self.connection_collation = None;
                 Ok(json!({"affectedRows":0}))
             }
+            Statement::LockTables { tables } => self.lock_tables(&tables),
+            Statement::UnlockTables => {
+                self.release_table_locks();
+                self.locked_tables.clear();
+                Ok(json!({"affectedRows":0}))
+            }
+            Statement::Analyze { table_name, .. } => self.analyze_table(&table_name, arrays),
             Statement::ShowVariable { variable } => {
                 let [kind, from, name] = variable.as_slice() else {
                     return Err("unsupported SHOW".into());
@@ -341,36 +436,101 @@ impl Database {
                 variables: OneOrManyWithParens::One(n),
                 value,
                 ..
-            } if n.to_string().eq_ignore_ascii_case("time_zone") => {
-                let [Expr::Value(Literal::SingleQuotedString(zone))] = value.as_slice() else {
+            } if matches!(
+                n.to_string().to_ascii_lowercase().as_str(),
+                "character_set_results"
+                    | "@@character_set_results"
+                    | "@@session.character_set_results"
+                    | "@@local.character_set_results"
+            ) =>
+            {
+                let [expr] = value.as_slice() else {
+                    return Err("expected one character set".into());
+                };
+                let cell = if let Expr::Identifier(i) = expr {
+                    Cell::Text(i.value.clone())
+                } else {
+                    Term::bind(expr, &vec![], args)?.eval(&[])?.raw()
+                };
+                self.raw_results = match cell {
+                    Cell::Null => true,
+                    Cell::Text(name)
+                        if name.eq_ignore_ascii_case("utf8mb4")
+                            || name.eq_ignore_ascii_case("DEFAULT") =>
+                    {
+                        false
+                    }
+                    _ => return Err("unsupported result character set".into()),
+                };
+                Ok(json!({"affectedRows":0}))
+            }
+            Statement::SetVariable {
+                variables: OneOrManyWithParens::One(n),
+                ..
+            } if matches!(
+                n.to_string().to_ascii_lowercase().as_str(),
+                "system_time_zone"
+                    | "@@system_time_zone"
+                    | "@@session.system_time_zone"
+                    | "@@local.system_time_zone"
+            ) =>
+            {
+                return Err("1238 HY000 Variable 'system_time_zone' is a read only variable".into())
+            }
+            Statement::SetVariable {
+                variables: OneOrManyWithParens::One(n),
+                value,
+                ..
+            } if matches!(
+                n.to_string().to_ascii_lowercase().as_str(),
+                "time_zone" | "@@time_zone" | "@@session.time_zone" | "@@local.time_zone"
+            ) =>
+            {
+                let [expr] = value.as_slice() else {
                     return Err("expected time zone".into());
                 };
-                require(
-                    temporal::offset(zone).is_some(),
-                    "1298 HY000 Unknown time zone",
-                )?;
-                self.zone = Some(zone.clone());
+                let zone = self.zone_value(expr, args, "SESSION")?;
+                self.zone = (zone != "SYSTEM").then_some(zone);
                 Ok(json!({"affectedRows":0}))
             }
             Statement::SetVariable {
                 variables: OneOrManyWithParens::One(n),
                 value,
                 ..
-            } if n.to_string().eq_ignore_ascii_case("transaction_isolation") => {
-                require(self.transaction.is_none(), "1568 25001 active transaction")?;
-                self.read_committed = match value.as_slice() {
-                    [Expr::Value(Literal::SingleQuotedString(s))]
-                        if s.eq_ignore_ascii_case("READ-COMMITTED") =>
-                    {
-                        true
-                    }
-                    [Expr::Value(Literal::SingleQuotedString(s))]
-                        if s.eq_ignore_ascii_case("REPEATABLE-READ") =>
-                    {
-                        false
-                    }
-                    _ => return Err("unsupported isolation level".into()),
-                };
+            } if matches!(
+                n.to_string().to_ascii_lowercase().as_str(),
+                "transaction_isolation"
+                    | "@@transaction_isolation"
+                    | "@@session.transaction_isolation"
+                    | "transaction_read_only"
+                    | "@@transaction_read_only"
+                    | "@@session.transaction_read_only"
+            ) =>
+            {
+                require(value.len() == 1, "1064 42000 Expected one value")?;
+                let key = n.to_string().to_ascii_lowercase();
+                let name = key.rsplit('.').next().unwrap().trim_start_matches('@');
+                let raw = value[0].to_string();
+                let v = raw.trim_matches(['\'', '"']);
+                let invalid =
+                    || format!("1231 42000 Variable '{name}' can't be set to the value of '{v}'");
+                if name == "transaction_isolation" {
+                    self.isolation = match v.to_ascii_uppercase().as_str() {
+                        "READ-COMMITTED" => Some(TransactionIsolationLevel::ReadCommitted),
+                        "READ-UNCOMMITTED" => Some(TransactionIsolationLevel::ReadUncommitted),
+                        "SERIALIZABLE" => Some(TransactionIsolationLevel::Serializable),
+                        "REPEATABLE-READ" | "DEFAULT" => None,
+                        _ => return Err(invalid()),
+                    };
+                    self.next_isolation = None;
+                } else {
+                    self.transaction_read_only = match v.to_ascii_uppercase().as_str() {
+                        "ON" | "TRUE" | "1" => true,
+                        "OFF" | "FALSE" | "0" | "DEFAULT" => false,
+                        _ => return Err(invalid()),
+                    };
+                    self.next_read_only = None;
+                }
                 Ok(json!({"affectedRows":0}))
             }
             Statement::SetVariable {
@@ -389,7 +549,7 @@ impl Database {
                 db_name,
                 if_not_exists,
                 ..
-            } => self.create_schema(&db_name, if_not_exists),
+            } => self.define_schema(&db_name, if_not_exists, &options),
             Statement::Drop {
                 object_type: ObjectType::Database,
                 names,
@@ -418,49 +578,86 @@ impl Database {
                 obj_type: ShowCreateObject::Table,
                 obj_name,
             } => {
+                if options.schema_show {
+                    let name = single(&obj_name)?.value.clone();
+                    let (charset, collate) = self.schema_defaults(&name);
+                    let ddl = format!(
+                        "CREATE DATABASE `{}` /*!40100 DEFAULT CHARACTER SET {} COLLATE {} */",
+                        name.replace('`', "``"),
+                        charset,
+                        collate
+                    );
+                    let row = if arrays {
+                        json!([name, ddl])
+                    } else {
+                        json!({"Database":name,"Create Database":ddl})
+                    };
+                    require(
+                        name == schema::DEFAULT || self.schemas.contains(&name),
+                        "1049 42000 Unknown database",
+                    )?;
+                    return Ok(json!({"rows":[row],"columns":["Database","Create Database"]}));
+                }
                 let n = &table_name(&obj_name)?.value;
-                let ddl = self.table(&self.table_key(&obj_name)?)?.definition_sql();
+                let ddl = self.table(&self.table_key(&obj_name)?)?.show_create_sql();
                 let row = if arrays {
                     json!([n, ddl])
                 } else {
                     json!({"Table":n,"Create Table":ddl})
                 };
-                Ok(json!({"rows":[row]}))
+                Ok(json!({"rows":[row],"columns":["Table","Create Table"]}))
             }
             Statement::ShowTables {
                 full,
-                show_options,
+                mut show_options,
                 extended: false,
                 history: false,
                 terse: false,
                 external: false,
             } => {
+                let scope = show_options.show_in.take();
+                let database = if let Some(scope) = &scope {
+                    require(scope.parent_type.is_none(), "unsupported SHOW TABLES scope")?;
+                    let name =
+                        &single(scope.parent_name.as_ref().ok_or("expected database")?)?.value;
+                    require(
+                        name == schema::DEFAULT || self.schemas.contains(name),
+                        "1049 42000 Unknown database",
+                    )?;
+                    name.as_str()
+                } else {
+                    self.schema()
+                };
                 require(
                     show_options.to_string().trim().is_empty(),
                     "unsupported SHOW TABLES options",
                 )?;
                 let rows: Vec<_> = self
                     .permanent()
-                    .filter(|(key, _)| schema::parts(key).0 == self.schema())
+                    .filter(|(key, _)| schema::parts(key).0 == database)
                     .map(|(key, _)| (schema::parts(key).1, "BASE TABLE"))
                     .chain(
                         self.views
                             .iter()
-                            .filter(|(name, _)| self.schema() == schema::parts(name).0)
+                            .filter(|(name, _)| database == schema::parts(name).0)
                             .map(|(name, _)| (schema::parts(name).1, "VIEW")),
                     )
                     .collect::<std::collections::BTreeMap<_, _>>()
                     .into_iter()
-                    .map(|(name, kind)| match (arrays, full) {
-                        (true, true) => json!([name, kind]),
-                        (true, false) => json!([name]),
-                        (false, true) => {
-                            json!({(format!("Tables_in_{}",self.schema())):name,"Table_type":kind})
+                    .map(|(name, kind)| {
+                        if full {
+                            vec![json!(name), json!(kind)]
+                        } else {
+                            vec![json!(name)]
                         }
-                        (false, false) => json!({(format!("Tables_in_{}",self.schema())):name}),
                     })
                     .collect();
-                Ok(json!({"rows":rows}))
+                let label = format!("Tables_in_{database}");
+                let mut names = vec![label.as_str()];
+                if full {
+                    names.push("Table_type");
+                }
+                Ok(self.report(&names, rows, arrays))
             }
             Statement::CreateView {
                 name,
@@ -474,12 +671,45 @@ impl Database {
                 let n = self.table_key(&name)?;
                 require(columns.is_empty(), "explicit view columns unsupported")?;
                 require(
+                    !options.alter_view || !self.tables.contains_key(&n),
+                    "1347 HY000 Target is not a view",
+                )?;
+                require(
                     !self.tables.contains_key(&n) && (or_replace || !self.views.contains_key(&n)),
                     "1050 42S01 table exists",
                 )?;
+                if options.alter_view {
+                    let previous = self.views.get(&n).ok_or("1146 42S02 View does not exist")?;
+                    self.server.authorize_definer(Some(&previous.definer))?;
+                    options
+                        .view_definer
+                        .get_or_insert_with(|| previous.definer.clone());
+                    options.view_invoker.get_or_insert(previous.invoker);
+                }
                 self.views.remove_mut(&n);
-                self.select_rows(&query, &mut [].iter(), false)?;
-                self.views.insert_mut(n, query);
+                let mut source = self.clone();
+                source.selected = Some(schema::parts(&n).0.into());
+                source.check_view_sources(&query, true)?;
+                source.select_rows(&query, &mut [].iter(), false)?;
+                if options.view_check != admin::views::CheckOption::None
+                    && !self.updatable_view(&query, schema::parts(&n).0)
+                {
+                    let (db, name) = schema::parts(&n);
+                    return Err(format!(
+                        "1368 HY000 CHECK OPTION on non-updatable view '{db}.{name}'"
+                    ));
+                }
+                self.views.insert_mut(
+                    n,
+                    admin::views::View {
+                        query,
+                        definer: options
+                            .view_definer
+                            .unwrap_or_else(|| self.server.principal()),
+                        invoker: options.view_invoker.unwrap_or(false),
+                        check: options.view_check,
+                    },
+                );
                 Ok(json!({"affectedRows":0}))
             }
             Statement::Drop {
@@ -494,6 +724,9 @@ impl Database {
                         if_exists || self.views.contains_key(n),
                         "1051 42S02 unknown view",
                     )?;
+                    if let Some(view) = self.views.get(n) {
+                        self.server.check_protected_definer(Some(&view.definer))?;
+                    }
                     self.views.remove_mut(n);
                 }
                 Ok(json!({"affectedRows":0}))
@@ -506,11 +739,24 @@ impl Database {
                 require(table_names.len() == 1, "expected single truncate target")?;
                 let name = &table_names[0].name;
                 let n = self.table_key(name)?;
+                self.check_truncate_references(&n)?;
                 let copy = self.table(&n)?.empty_copy(name.clone(), false, false)?;
                 self.tables.insert_mut(n, copy);
                 Ok(json!({"affectedRows":0}))
             }
             Statement::CreateTable(mut c) => {
+                let schema_name = if c.name.0.len() == 2 {
+                    c.name.0[0].value.as_str()
+                } else {
+                    self.schema()
+                };
+                // An explicit table charset has its own default collation.
+                if c.default_charset.is_none() && c.collation.is_none() {
+                    if let Some((charset, collate)) = self.schema_defaults.get(schema_name) {
+                        c.default_charset = Some(charset.clone());
+                        c.collation = Some(collate.clone());
+                    }
+                }
                 // MySQL 8.4 parses inline REFERENCES without installing a constraint.
                 if matches!(self.version, Version::V84) {
                     for column in &mut c.columns {
@@ -544,6 +790,7 @@ impl Database {
                     } else {
                         Table::create(c, options)?
                     };
+                    self.validate_constraint_names(&n, &t)?;
                     self.tables.insert_mut(n, t);
                 }
                 Ok(json!({"affectedRows":0}))
@@ -558,9 +805,16 @@ impl Database {
                         !self.tables.contains_key(&target) && !self.views.contains_key(&target),
                         "1050 42S01 table exists",
                     )?;
+                    require(
+                        schema::parts(&n).0 == schema::parts(&target).0
+                            || !self.triggers.iter().any(|(_, t)| t.table == n),
+                        "1435 HY000 Trigger in wrong schema",
+                    )?;
                     let t = self.table(&n)?.renamed(table_name.clone())?;
                     self.tables.remove_mut(&n);
+                    self.validate_constraint_names(&target, &t)?;
                     self.tables.insert_mut(target.clone(), t);
+                    self.rename_references(&n, &target, &[])?;
                     if self.temporary.contains(&n) {
                         self.temporary.remove_mut(&n);
                         self.temporary.insert_mut(target.clone());
@@ -574,9 +828,35 @@ impl Database {
                     }
                     return Ok(json!({"affectedRows":0}));
                 }
-                let table = self.table(&n)?.alter(operations, options)?;
-                self.tables.insert_mut(n, table);
-                Ok(json!({"affectedRows":0}))
+                let renamed = operations
+                    .iter()
+                    .filter_map(|op| match op {
+                        AlterTableOperation::RenameColumn {
+                            old_column_name: from,
+                            new_column_name: to,
+                        }
+                        | AlterTableOperation::ChangeColumn {
+                            old_name: from,
+                            new_name: to,
+                            ..
+                        } if from != to => Some((from.clone(), to.clone())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let current = self.table(&n)?;
+                let mut table =
+                    current.alter(operations, &mut options, !self.foreign_checks_disabled)?;
+                self.validate_constraint_names(&n, &table)?;
+                let copied = if options.copy_algorithm {
+                    table.rows.size()
+                } else {
+                    0
+                };
+                self.warnings =
+                    table.update_index_statistics(current, &options, schema::parts(&n).1);
+                self.tables.insert_mut(n.clone(), table);
+                self.rename_references(&n, &n, &renamed)?;
+                Ok(json!({"affectedRows":copied}))
             }
             Statement::Drop {
                 object_type: ObjectType::Table,
@@ -617,26 +897,42 @@ impl Database {
                 let name = single(i.name.as_ref().ok_or("index needs a name")?)?
                     .value
                     .clone();
-                self.edit(self.table_key(&i.table_name)?, |t| {
+                self.edit(self.table_key(&i.table_name)?, |t, _| {
                     let s = t.scope("");
                     let fields = i
                         .columns
                         .iter()
                         .map(|e| col(&s, &e.expr))
                         .collect::<Result<_>>()?;
+                    let key = name.to_ascii_lowercase();
                     if options.spatial {
                         t.spatial(name, fields)?;
                     } else {
                         t.add_index(name, fields, i.unique)?;
+                        t.prune_foreign_indexes();
+                    }
+                    if options.hidden_indexes.contains(&key) {
+                        t.hide_index(&key)?;
                     }
                     Ok(json!({"affectedRows":0}))
                 })
             }
             Statement::Insert(mut i) => {
-                if let Some(view) = self.views.get(&self.table_key(&i.table_name)?) {
-                    i.table_name =
-                        writable_view(view, schema::parts(&self.table_key(&i.table_name)?).0)?.0;
-                }
+                let key = self.table_key(&i.table_name)?;
+                let view = if self.views.contains_key(&key) {
+                    let (base, write) = self.view_target(
+                        &key,
+                        admin::views::Mutation::Insert {
+                            columns: &i.columns,
+                            replace: i.replace_into,
+                            duplicate: i.on.is_some(),
+                        },
+                    )?;
+                    i.table_name = base;
+                    Some(write)
+                } else {
+                    None
+                };
                 if i.replace_into || i.on.is_some() {
                     let target = &self.table_key(&i.table_name)?;
                     require(
@@ -654,7 +950,14 @@ impl Database {
                 self.write_rows(
                     self.table_key(&i.table_name)?,
                     "INSERT",
-                    |t, ids, before, d| t.insert(i, source, args, ids, before, d),
+                    |t, ids, before, d, db| {
+                        ids.view = view;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            ids.load_warnings = options.load_warnings;
+                        }
+                        t.insert(i, source, args, ids, before, d, db)
+                    },
                 )
             }
             Statement::Update {
@@ -680,9 +983,8 @@ impl Database {
                 )?;
                 self.modify(tables.pop().unwrap(), None, d.selection, args)
             }
-            Statement::Call(f) => self.call_procedure(f, args, arrays),
             Statement::Query(q) => {
-                let mut result = self.select(&q, args, arrays)?;
+                let mut result = self.select(&q, args, arrays, &options.labels)?;
                 if self.wire_columns && !options.binary_fields.is_empty() {
                     result["binary_fields"] = json!(options.binary_fields);
                 }
@@ -720,12 +1022,17 @@ impl Database {
         if self.shared.is_some() && self.transaction.is_none() {
             let mut visible = self.clone();
             visible.refresh();
+            #[cfg(not(target_arch = "wasm32"))]
+            visible.copy_committed_log();
             visible.shared = None;
             return visible.fork();
         }
 
         Self {
             server: self.server.fork(),
+            #[cfg(not(target_arch = "wasm32"))]
+            row_log: self.row_log.clone(),
+            events: self.events.clone(),
             triggers: self.triggers.clone(),
             routines: self.routines.clone(),
             procedures: self.procedures.clone(),
@@ -734,20 +1041,40 @@ impl Database {
             temporary: self.temporary.clone(),
             selected: self.selected.clone(),
             schemas: self.schemas.clone(),
+            schema_defaults: self.schema_defaults.clone(),
             catalog: self.catalog.clone(),
             connection_collation: self.connection_collation,
+            raw_results: self.raw_results,
             manual_commit: self.manual_commit,
             zone: self.zone.clone(),
-            read_committed: self.read_committed,
+            isolation: self.isolation,
+            transaction_read_only: self.transaction_read_only,
             mode: self.mode.clone(),
             socket: self.socket.clone(),
             relaxed: self.relaxed,
+            foreign_checks_disabled: self.foreign_checks_disabled,
+            unique_checks_disabled: self.unique_checks_disabled,
             version: self.version,
             ..Self::new()
         }
     }
     pub fn session(&mut self) -> std::result::Result<Self, String> {
         self.connect()
+    }
+    /// COM_RESET_CONNECTION preserves the database selected by the client.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reset_connection(&mut self) {
+        let selected = self.selected.take();
+        let catalog = self.catalog.take();
+        self.reset();
+        self.selected = selected;
+        self.catalog = catalog;
+        self.server.select_scope_schema(
+            self.catalog
+                .as_deref()
+                .or(self.selected.as_deref())
+                .unwrap_or(schema::DEFAULT),
+        );
     }
     pub fn reset(&mut self) {
         self.server.reset_roles();
@@ -756,22 +1083,39 @@ impl Database {
         }
         self.manual_commit = false;
         self.lock_timeout = None;
+        self.explicit = None;
+        self.log_bin_disabled = false;
+        self.foreign_checks_disabled = self.default_checks_disabled("foreign_key_checks");
+        self.unique_checks_disabled = self.default_checks_disabled("unique_checks");
+        self.gtid_tag = None;
+        self.week_format = self.default_week_format();
+        self.max_execution_time = self.default_execution_time();
+        self.release_table_locks();
+        self.locked_tables.clear();
         self.cache.reset();
         self.abort();
         self.refresh();
+        self.raw_results = false;
         self.connection_collation = None;
-        self.zone = None;
-        self.read_committed = false;
+        self.zone = self.default_zone();
+        self.isolation = None;
+        self.transaction_read_only = false;
+        self.next_read_only = None;
+        self.next_isolation = None;
         self.relaxed = false;
         self.mode = None;
         self.warnings.clear();
         self.has_error = false;
+        self.diag_row_count = 0;
+        self.diag_record = None;
         for name in self.temporary.iter() {
             self.tables.remove_mut(name);
         }
         self.temporary = Default::default();
         self.selected = None;
         self.catalog = None;
+        self.refresh_thread_settings();
+        self.refresh_thread_diagnostics();
     }
     #[cfg(target_arch = "wasm32")]
     pub fn batch(&mut self, sql: &str, arrays: bool) -> std::result::Result<String, String> {
@@ -790,39 +1134,24 @@ impl Database {
     }
 }
 
-fn writable_view(q: &Query, db: &str) -> Result<(ObjectName, Option<Expr>)> {
-    let SetExpr::Select(s) = &*q.body else {
-        return Err("1288 HY000 view is not updatable".into());
-    };
-    require(
-        s.from.len() == 1
-            && s.from[0].joins.is_empty()
-            && s.distinct.is_none()
-            && matches!(s.projection.as_slice(), [SelectItem::Wildcard(_)])
-            && matches!(&s.group_by,GroupByExpr::Expressions(e,_) if e.is_empty())
-            && q.limit.is_none()
-            && q.with.is_none()
-            && s.having.is_none(),
-        "1288 HY000 view is not updatable",
-    )?;
-    relation(&s.from[0].relation)?;
-    let TableFactor::Table { name, .. } = &s.from[0].relation else {
-        return Err("1288 HY000 view is not updatable".into());
-    };
-    let mut base = name.clone();
-    if base.0.len() == 1 {
-        base.0.insert(0, Ident::new(db));
-    }
-    Ok((base, s.selection.clone()))
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 impl Database {
     pub fn session_identifier(&self) -> u32 {
         self.session_id
     }
     pub fn blocking_session(&self) -> Option<u32> {
-        self.blocker
+        // Performance Schema lists all holders. The wait graph follows the
+        // most recent conflicting holder until that holder releases its lock.
+        self.blockers.last().copied()
+    }
+    pub fn take_call_commits(&mut self) -> Vec<Database> {
+        std::mem::take(&mut self.call_commits)
+    }
+    pub fn take_failed_call_results(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.failed_call_results)
+    }
+    pub fn set_multi_results(&mut self, enabled: bool) {
+        self.wire_multi_results = enabled;
     }
     pub fn enable_wire_columns(&mut self) {
         self.wire_columns = true;

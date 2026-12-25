@@ -2,6 +2,20 @@ use mylite::Database;
 use serde_json::json;
 
 #[test]
+fn mysql_84_compatibility_profile_reports_consistently() {
+    let mut db = Database::for_version("8.4").unwrap();
+    assert_eq!(
+        db.execute("SELECT VERSION() AS v", &[]).unwrap()["rows"][0]["v"],
+        "8.4.10"
+    );
+    assert_eq!(
+        db.execute("SELECT @@version AS v", &[]).unwrap()["rows"][0]["v"],
+        "8.4.10"
+    );
+    assert!(Database::for_version("5.7").is_err());
+}
+
+#[test]
 fn programs_are_atomic_and_views_follow_the_transaction() {
     for version in ["9.7", "26.7", "26.10"] {
         let mut db = Database::for_version(version).unwrap();
@@ -81,4 +95,88 @@ fn spatial_filter_and_bound_pagination() {
             json!([{"x":3.0},{"x":6.0}])
         );
     }
+}
+
+#[test]
+fn trigger_order_is_per_row_and_position_is_scoped_to_timing_and_event() {
+    let mut db = Database::for_version("8.4").unwrap();
+    db.exec(
+        "CREATE TABLE t(v INT);
+         CREATE TABLE audit(id INT PRIMARY KEY AUTO_INCREMENT, v INT);
+         CREATE TRIGGER z BEFORE INSERT ON t FOR EACH ROW SET NEW.v=NEW.v*10;
+         CREATE TRIGGER a BEFORE INSERT ON t FOR EACH ROW SET NEW.v=NEW.v+1;
+         CREATE TRIGGER m BEFORE INSERT ON t FOR EACH ROW PRECEDES z SET NEW.v=NEW.v+2;
+         CREATE TRIGGER y AFTER INSERT ON t FOR EACH ROW INSERT INTO audit(v) VALUES(NEW.v);
+         CREATE TRIGGER b AFTER INSERT ON t FOR EACH ROW FOLLOWS y INSERT INTO audit(v) VALUES(NEW.v+50);
+         INSERT INTO t VALUES(1),(2)",
+        false,
+    ).unwrap();
+    assert_eq!(
+        db.execute("SELECT v FROM audit ORDER BY id", &[]).unwrap()["rows"],
+        json!([{"v":31},{"v":81},{"v":41},{"v":91}])
+    );
+    assert!(db
+        .execute(
+            "CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH ROW PRECEDES y SET NEW.v=0",
+            &[]
+        )
+        .unwrap_err()
+        .starts_with("3011"));
+    db.execute("DROP TRIGGER z", &[]).unwrap();
+    assert_eq!(
+        db.execute(
+            "SELECT ACTION_ORDER AS n FROM information_schema.TRIGGERS WHERE TRIGGER_NAME='a'",
+            &[]
+        )
+        .unwrap()["rows"],
+        json!([{"n":2}])
+    );
+}
+
+#[test]
+fn compound_trigger_steps_bind_old_and_new_and_roll_back_together() {
+    let mut db = Database::for_version("8.4").unwrap();
+    db.exec(
+        "CREATE TABLE base_data(id INT PRIMARY KEY, v INT);
+         CREATE TABLE trail(id INT, v INT, note VARCHAR(10));
+         CREATE TABLE totals(id INT PRIMARY KEY, v INT);
+         INSERT INTO base_data VALUES(1,2),(2,3);
+         INSERT INTO totals VALUES(2,9);
+         CREATE TRIGGER adjust BEFORE UPDATE ON base_data FOR EACH ROW BEGIN
+           SET NEW.v=NEW.v+OLD.v;
+           SET NEW.v=NEW.v*2;
+         END;
+         CREATE TRIGGER audit AFTER UPDATE ON base_data FOR EACH ROW BEGIN
+           INSERT INTO trail VALUES(NEW.id,OLD.v,'old;end');
+           INSERT INTO totals VALUES(NEW.id,NEW.v);
+           INSERT INTO trail VALUES(NEW.id,NEW.v,'new;end');
+         END;
+         START TRANSACTION",
+        false,
+    )
+    .unwrap();
+    assert!(db
+        .execute("UPDATE base_data SET v=5", &[])
+        .unwrap_err()
+        .contains("1062"));
+    assert_eq!(
+        db.execute("SELECT * FROM trail", &[]).unwrap()["rows"],
+        json!([])
+    );
+    assert_eq!(
+        db.execute("SELECT * FROM totals", &[]).unwrap()["rows"],
+        json!([{"id":2,"v":9}])
+    );
+    db.execute("UPDATE base_data SET v=5 WHERE id=1", &[])
+        .unwrap();
+    assert_eq!(
+        db.execute("SELECT v,note FROM trail ORDER BY v", &[])
+            .unwrap()["rows"],
+        json!([{"v":2,"note":"old;end"},{"v":14,"note":"new;end"}])
+    );
+    db.execute("ROLLBACK", &[]).unwrap();
+    assert_eq!(
+        db.execute("SELECT * FROM trail", &[]).unwrap()["rows"],
+        json!([])
+    );
 }

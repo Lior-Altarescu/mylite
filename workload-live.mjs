@@ -1,10 +1,11 @@
+import { selectedReleases } from "./differential/releases.mjs";
 // Disposable standalone MySQL sockets only. Use the same seed for every profile.
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { MyLiteDBServer } from "mylitedb/server";
 const { default: mysql } = await import(resolve(process.argv[3]));
-for (const release of ["8.4.10", "9.7.4", "26.7.0", "26.10.0"]) {
+for (const release of selectedReleases()) {
   const s = await MyLiteDBServer.start({
     version: release.slice(0, release.lastIndexOf(".")),
     executable: process.argv[4],

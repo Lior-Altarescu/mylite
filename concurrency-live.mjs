@@ -1,3 +1,6 @@
+import { deadlockCases, sharedBlockers } from "./differential/deadlock.mjs";
+import { isolationCases } from "./differential/isolation.mjs";
+import { selectedReleases } from "./differential/releases.mjs";
 // Exercise lock queues with independent clients and compare observed values and errors.
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -53,6 +56,16 @@ async function run(options) {
     await b.commit();
     await a.rollback();
     await view();
+    out.push(...await isolationCases(a,b));
+    const monitor=await mysql.createConnection(options);
+    try {
+      out.push(...await deadlockCases(a,b,monitor));
+      const writer=await mysql.createConnection(options);
+      try {
+        await writer.query("USE contention");
+        out.push(...await sharedBlockers(a,b,writer,monitor));
+      } finally { await writer.end(); }
+    } finally { await monitor.end(); }
     return out;
   } finally {
     await Promise.allSettled([a.rollback(), b.rollback()]);
@@ -61,7 +74,7 @@ async function run(options) {
   }
 }
 await Promise.all(
-  ["8.4.10", "9.7.4", "26.7.0", "26.10.0"].map(async (release) => {
+  selectedReleases().map(async (release) => {
     const server = await MyLiteDBServer.start({
       version: release.slice(0, release.lastIndexOf(".")),
       executable: process.argv[4],

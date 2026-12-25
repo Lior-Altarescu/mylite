@@ -1,0 +1,54 @@
+name: MySQL differential tests
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'wire/**'
+      - 'differential/**'
+      - '*.mjs'
+      - 'Cargo.*'
+      - 'package.json'
+      - '.github/workflows/differential.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['8.4.10', '9.7.4', '26.7.0', '26.10.0']
+    env:
+      RELEASE: ${{ matrix.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libaio1
+          npm install --no-save --package-lock=false --ignore-scripts mysql2@3.27.0
+      - name: Verify and unpack MySQL Community Server
+        run: |
+          file="mysql-$RELEASE-linux-glibc2.28-x86_64-minimal.tar.xz"
+          curl -fsS --retry 3 "https://cdn.mysql.com/Downloads/MySQL-${RELEASE%.*}/$file" -o "$file"
+          grep -F "  $file" differential/SHA256SUMS | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/mysql/$RELEASE"
+          tar -xJf "$file" -C "$RUNNER_TEMP/mysql/$RELEASE" --strip-components=1
+      - name: Compare against MySQL
+        run: npm run test:differential -- "$RUNNER_TEMP/mysql" "$RELEASE"
+      - name: Exercise wire commands, compression and TLS
+        if: matrix.release == '8.4.10'
+        run: |
+          cargo test --locked --release --manifest-path wire/Cargo.toml --target-dir target
+          MYLITEDB_TEST_BINARY="$PWD/target/release/mylite-wire" npm run test:server

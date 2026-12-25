@@ -15,7 +15,9 @@ pub(super) fn precision(spec: ExactNumberInfo) -> Result<(u32, u32)> {
     Ok((p as u32, s as u32))
 }
 
+#[derive(PartialEq)]
 struct Foreign {
+    name: Option<Ident>,
     fields: Vec<usize>,
     parent: ObjectName,
     targets: Vec<Ident>,
@@ -24,11 +26,32 @@ struct Foreign {
 }
 #[derive(Default)]
 pub(super) struct Rules {
+    pub updates: BTreeMap<usize, Term>,
     pub defaults: BTreeMap<usize, Term>,
     pub generated: BTreeMap<usize, Term>,
-    pub checks: Vec<Term>,
+    pub checks: Vec<(String, Term)>,
     foreign: Vec<Foreign>,
 }
+fn reject_uuid_generator(expr: &Expr, name: &Ident, generated: bool) -> Result<()> {
+    use std::ops::ControlFlow;
+    if let ControlFlow::Break(func) = visit_expressions(expr, |part| {
+        if let Expr::Function(f) = part {
+            let func = f.name.to_string().to_ascii_lowercase();
+            if matches!(func.as_str(), "uuid" | "uuid_short") {
+                return ControlFlow::Break(func);
+            }
+        }
+        ControlFlow::Continue(())
+    }) {
+        return Err(if generated {
+            format!("3763 HY000 Expression of generated column '{}' contains a disallowed function: {func}.", name.value)
+        } else {
+            format!("3814 HY000 An expression of a check constraint '{}' contains disallowed function: {func}.", name.value)
+        });
+    }
+    Ok(())
+}
+
 impl Rules {
     pub fn bind(t: &Table) -> Result<Self> {
         let mut rules = Self::default();
@@ -69,6 +92,12 @@ impl Rules {
                         }
                         rules.defaults.insert(i, term);
                     }
+                    ColumnOption::OnUpdate(e) => {
+                        require(
+                            rules.updates.insert(i, bind(e)?).is_none(),
+                            "duplicate ON UPDATE",
+                        )?;
+                    }
                     ColumnOption::Default(e) if temporal::current(e).is_some() => {
                         has_default = true;
                         rules.defaults.insert(i, bind(e)?);
@@ -86,6 +115,7 @@ impl Rules {
                         ..
                     } => {
                         let term = bind(e)?;
+                        reject_uuid_generator(e, &d.name, true)?;
                         require(!term.references(i), "recursive generated column")?;
                         if *generation_expr_mode == Some(GeneratedExpressionMode::Stored) {
                             stored.insert(i);
@@ -97,26 +127,19 @@ impl Rules {
                     }
                     ColumnOption::Check(e) => {
                         let check = bind(e)?;
+                        reject_uuid_generator(
+                            e,
+                            opt.name.as_ref().ok_or("missing CHECK name")?,
+                            false,
+                        )?;
                         require(
                             !(0..scope.len()).any(|j| j != i && check.references(j)),
                             "column check references another column",
                         )?;
-                        rules.checks.push(check);
-                    }
-                    ColumnOption::ForeignKey {
-                        foreign_table,
-                        referred_columns,
-                        on_delete,
-                        on_update,
-                        ..
-                    } => {
-                        rules.foreign.push(Foreign {
-                            fields: vec![i],
-                            parent: foreign_table.clone(),
-                            targets: referred_columns.clone(),
-                            delete: *on_delete,
-                            update: *on_update,
-                        });
+                        rules.checks.push((
+                            opt.name.as_ref().ok_or("missing CHECK name")?.value.clone(),
+                            check,
+                        ));
                     }
                     _ => {}
                 }
@@ -135,9 +158,14 @@ impl Rules {
                             "duplicate CHECK name",
                         )?;
                     }
-                    rules.checks.push(bind(expr)?);
+                    reject_uuid_generator(expr, name.as_ref().ok_or("missing CHECK name")?, false)?;
+                    rules.checks.push((
+                        name.as_ref().ok_or("missing CHECK name")?.value.clone(),
+                        bind(expr)?,
+                    ));
                 }
                 TableConstraint::ForeignKey {
+                    name,
                     columns,
                     foreign_table,
                     referred_columns,
@@ -146,6 +174,7 @@ impl Rules {
                     ..
                 } => {
                     rules.foreign.push(Foreign {
+                        name: name.clone(),
                         fields: t.fields(columns)?,
                         parent: foreign_table.clone(),
                         targets: referred_columns.clone(),
@@ -164,14 +193,14 @@ impl Rules {
         }
         if let Some(i) = t.auto {
             require(
-                !rules.checks.iter().any(|e| e.references(i)),
+                !rules.checks.iter().any(|(_, e)| e.references(i)),
                 "CHECK on auto increment",
             )?;
         }
         for fk in &rules.foreign {
             require(
                 fk.fields.len() == fk.targets.len() && !fk.fields.is_empty(),
-                "foreign key arity",
+                "1239 42000 Incorrect foreign key definition",
             )?;
             for &i in &fk.fields {
                 require(!virtuals.contains(&i), "virtual foreign key")?;
@@ -185,7 +214,7 @@ impl Rules {
                     || nullable
                     || fk.update == Some(Action::Cascade)
                 {
-                    require(!rules.checks.iter().any(|e|e.references(i)),"3823 HY000 Column used in a check constraint is needed in a foreign key referential action")?;
+                    require(!rules.checks.iter().any(|(_,e)|e.references(i)),"3823 HY000 Column used in a check constraint is needed in a foreign key referential action")?;
                 }
                 if nullable || fk.update == Some(Action::Cascade) {
                     require(!stored.contains(&i), "invalid cascading column")?;
@@ -201,6 +230,11 @@ impl Rules {
         if t.engine() != "INNODB" {
             rules.foreign.clear();
         }
+        rules.checks.retain(|(name, _)| {
+            !t.options
+                .disabled_checks
+                .contains(&name.to_ascii_lowercase())
+        });
         Ok(rules)
     }
 }
@@ -210,6 +244,9 @@ fn key(row: &Row, fields: &[usize]) -> Row {
 
 impl Database {
     pub(crate) fn check_drop_schema(&self, db: &str) -> Result<()> {
+        if self.foreign_checks_disabled {
+            return Ok(());
+        }
         for (name, table) in self.tables.iter() {
             let owner = schema::parts(name).0;
             if owner == db {
@@ -233,18 +270,63 @@ impl Database {
             for (name, t) in current.iter() {
                 for fk in &t.rules.foreign {
                     let parent_key = schema::parent(schema::parts(name).0, &fk.parent)?;
-                    let parent = self.table(&parent_key)?;
-                    require(parent.engine() == t.engine(), "foreign key engine mismatch")?;
-                    let fields = parent.fields(&fk.targets)?;
-                    let idx = parent
-                        .indexes
-                        .values()
-                        .find(|idx| {
-                            idx.unique
-                                && idx.fields == fields
-                                && idx.prefixes.iter().all(Option::is_none)
-                        })
-                        .ok_or("foreign key needs unique parent index")?;
+                    let prior_parent = old.tables.get(&parent_key);
+                    let prior_child = previous.get(name).filter(|p| p.rules.foreign.contains(fk));
+                    let unchanged = |id, value: &Row| {
+                        prior_child
+                            .and_then(|c| c.rows.get(&id))
+                            .is_some_and(|row| key(row, &fk.fields) == *value)
+                    };
+                    let Some(parent) = self.tables.get(&parent_key) else {
+                        if self.foreign_checks_disabled {
+                            continue;
+                        }
+                        require(
+                            prior_parent.is_none(),
+                            "3730 HY000 Cannot drop table referenced by a foreign key constraint",
+                        )?;
+                        require(
+                            prior_child.is_some(),
+                            "1824 HY000 Failed to open the referenced table",
+                        )?;
+                        for (&id, row) in t.rows.iter() {
+                            let value = key(row, &fk.fields);
+                            // With no parent table, 9.7+ also checks an
+                            // orphan when only a non-key column changed.
+                            let allowed = if matches!(self.version, Version::V84) {
+                                unchanged(id, &value)
+                            } else {
+                                prior_child.and_then(|c| c.rows.get(&id)) == Some(row)
+                            };
+                            require(
+                                value.contains(&Null) || allowed,
+                                "1452 23000 foreign key violation",
+                            )?;
+                        }
+                        continue;
+                    };
+                    require(
+                        parent.engine() == t.engine(),
+                        "1824 HY000 Foreign key engine mismatch",
+                    )?;
+                    let previous_fields = || prior_parent.and_then(|p| p.fields(&fk.targets).ok());
+                    let fields = parent.fields(&fk.targets).map_err(|_| {
+                        if previous_fields().is_some() {
+                            "1829 HY000 Cannot drop column needed in a foreign key constraint"
+                        } else {
+                            "3734 HY000 Missing column for foreign key constraint"
+                        }
+                    })?;
+                    let idx = parent.parent_index(&fields).ok_or_else(|| {
+                        if prior_parent
+                            .zip(previous_fields())
+                            .is_some_and(|(p, f)| p.parent_index(&f).is_some())
+                        {
+                            "1553 HY000 Cannot drop index needed in a foreign key constraint"
+                        } else {
+                            "6125 HY000 Missing unique key for foreign key constraint"
+                        }
+                    })?;
                     for (&i, &j) in fk.fields.iter().zip(&fields) {
                         let a = &t.columns[i].kind;
                         let b = &parent.columns[j].kind;
@@ -269,13 +351,26 @@ impl Database {
                                 || string(a) && string(b)
                                 || matches!(a, DataType::Binary(_) | DataType::Varbinary(_))
                                     && matches!(b, DataType::Binary(_) | DataType::Varbinary(_)),
-                            "foreign key type mismatch",
+                            "3780 HY000 Incompatible columns in foreign key constraint",
                         )?;
                     }
+                    if self.foreign_checks_disabled {
+                        continue;
+                    }
+                    // Enabling checks never retroactively validates imported orphans.
+                    // A parent key removed by this statement still needs its action.
+                    let prior_index = previous
+                        .get(&parent_key)
+                        .and_then(|p| p.parent_index(&fields));
                     let mut actions = vec![];
                     for (&id, row) in t.rows.iter() {
                         let value = key(row, &fk.fields);
                         if value.contains(&Null) || idx.entries.contains_key(&value) {
+                            continue;
+                        }
+                        if unchanged(id, &value)
+                            && !prior_index.is_some_and(|index| index.entries.contains_key(&value))
+                        {
                             continue;
                         }
                         let prior = previous
@@ -305,10 +400,17 @@ impl Database {
                         require(depth < 15, "cascade depth exceeded")?;
                         changed = true;
                         let mut child = self.table(name)?.clone();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let mut images = (mutations
+                            && !matches!(self.version, Version::V84)
+                            && self.capture_rows())
+                        .then(|| Vec::with_capacity(actions.len()));
                         for (id, target) in actions {
                             let Some(mut row) = child.rows.get(&id).cloned() else {
                                 continue;
                             };
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let prior = images.as_ref().map(|_| row.clone());
                             for idx in child.indexes.values_mut() {
                                 idx.change(id, &row, false)?;
                             }
@@ -320,6 +422,20 @@ impl Database {
                             } else {
                                 child.rows.remove_mut(&id);
                             }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(rows) = &mut images {
+                                rows.push((prior, child.rows.get(&id).cloned()));
+                            }
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(images) = images.filter(|v| !v.is_empty()) {
+                            self.row_log.cascade(
+                                &old.row_log,
+                                name,
+                                &child,
+                                self.check_flags(),
+                                images,
+                            );
                         }
                         self.tables.insert_mut(name.clone(), child);
                     }
@@ -340,69 +456,49 @@ impl Table {
     }
     pub(crate) fn alter(
         &self,
-        ops: Vec<AlterTableOperation>,
-        changes: syntax::Options,
+        mut ops: Vec<AlterTableOperation>,
+        changes: &mut syntax::Options,
+        check_foreign: bool,
     ) -> Result<Self> {
         use AlterTableOperation::*;
         let mut c = self.ddl().clone();
         let mut options = (*self.options).clone();
+        self.edit_constraints(&mut c, &mut options, &mut ops, changes)?;
+        self.edit_indexes(&mut c, &mut options, changes)?;
+        let retained = c
+            .constraints
+            .iter()
+            .filter(|k| matches!(k, TableConstraint::ForeignKey { .. }))
+            .count();
+        options.auto_indexes.retain(|key| {
+            !changes.drop_indexes.contains(key)
+                && !changes.rename_indexes.iter().any(|(old, _)| old == key)
+        });
         if changes.remove_partition {
             options.partition.clear();
         }
         if !changes.partition.is_empty() {
-            options.partition = changes.partition;
+            options.partition.clone_from(&changes.partition);
         }
-        if let Some(cs) = changes.charset {
+        if let Some(cs) = changes.charset.clone() {
             c.default_charset = Some(cs);
             c.collation = None;
         }
-        if let Some(co) = changes.collation {
+        if let Some(co) = changes.collation.clone() {
             c.collation = Some(co);
         }
-        if let Some(name) = &changes.drop_index {
-            let before = c.constraints.len();
-            c.constraints.retain(|key| match key {
-                TableConstraint::Index { name: Some(n), .. }
-                | TableConstraint::Unique {
-                    index_name: Some(n),
-                    ..
-                } => !n.value.eq_ignore_ascii_case(&name),
-                _ => true,
-            });
+        for (name, visible) in &changes.column_visibility {
             require(
-                c.constraints.len() != before || self.spatial_keys.contains(name),
-                "unknown secondary index",
+                c.columns
+                    .iter()
+                    .any(|col| col.name.value.eq_ignore_ascii_case(name)),
+                "1054 42S22 Unknown column",
             )?;
-        }
-        if let Some((kind, name)) = changes.drop_constraint {
-            let before = c.constraints.len();
-            c.constraints.retain(|k| match k {
-                TableConstraint::Check { name: Some(n), .. } if kind == "CHECK" => {
-                    !n.value.eq_ignore_ascii_case(&name)
-                }
-                TableConstraint::ForeignKey { name: Some(n), .. } if kind == "FOREIGN KEY" => {
-                    !n.value.eq_ignore_ascii_case(&name)
-                }
-                _ => true,
-            });
-            require(before != c.constraints.len(), "unknown constraint")?;
-        }
-        if let Some((old, new)) = changes.rename_index {
-            let mut found = false;
-            for k in &mut c.constraints {
-                match k {
-                    TableConstraint::Index { name: Some(n), .. }
-                    | TableConstraint::Unique {
-                        index_name: Some(n),
-                        ..
-                    } if n.value.eq_ignore_ascii_case(&old) => {
-                        n.value = new.clone();
-                        found = true;
-                    }
-                    _ => {}
-                }
+            if *visible {
+                options.invisible.remove(name);
+            } else {
+                options.invisible.insert(name.clone());
             }
-            require(found, "unknown index")?;
         }
         let mut source: Vec<_> = (0..c.columns.len()).map(Some).collect();
         let ops = ops.into_iter().flat_map(|op| match op {
@@ -431,7 +527,7 @@ impl Table {
                 c.columns
                     .iter()
                     .position(|d| d.name.value.eq_ignore_ascii_case(&n.value))
-                    .ok_or("unknown column")
+                    .ok_or("1054 42S22 Unknown column")
             };
             let mut reposition = None;
             match op {
@@ -479,10 +575,20 @@ impl Table {
                     let i = find(&col_name)?;
                     reposition = column_position.map(|pos| (i, pos));
                     let column = &mut c.columns[i];
+                    if self.copy_for_type_change(&column.data_type, &data_type)? {
+                        require(
+                            !changes.no_copy && !changes.lock_none,
+                            "1846 0A000 Cannot change column type INPLACE. Try ALGORITHM=COPY.",
+                        )?;
+                        changes.copy_algorithm = true;
+                    }
                     column.data_type = data_type;
-                    column
-                        .options
-                        .retain(|o| matches!(o.option, ColumnOption::Unique { .. }));
+                    column.options.retain(|o| {
+                        matches!(
+                            o.option,
+                            ColumnOption::Unique { .. } | ColumnOption::Check(_)
+                        )
+                    });
                     column.options.extend(
                         options
                             .into_iter()
@@ -501,16 +607,30 @@ impl Table {
                 DropColumn { column_name, .. } => {
                     let i = find(&column_name)?;
                     options.no_default.remove(&column_name.value);
+                    let dropped = column_name.value.to_ascii_lowercase();
+                    options.invisible.remove(&dropped);
+                    options.prefixes.retain(|(_, field), _| field != &dropped);
                     c.columns.remove(i);
                     source.remove(i);
-                    c.constraints.retain_mut(|k| match k {
-                        TableConstraint::Index { columns, .. }
-                        | TableConstraint::Unique { columns, .. }
-                        | TableConstraint::PrimaryKey { columns, .. } => {
-                            columns.retain(|n| !n.value.eq_ignore_ascii_case(&column_name.value));
-                            !columns.is_empty()
+                    c.constraints.retain_mut(|k| {
+                        let index_name = index_ddl::name_of(k);
+                        match k {
+                            TableConstraint::Index { columns, .. }
+                            | TableConstraint::Unique { columns, .. }
+                            | TableConstraint::PrimaryKey { columns, .. } => {
+                                columns
+                                    .retain(|n| !n.value.eq_ignore_ascii_case(&column_name.value));
+                                if columns.is_empty() {
+                                    if let Some(name) = index_name {
+                                        options.hidden_indexes.remove(&name);
+                                    }
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                            _ => true,
                         }
-                        _ => true,
                     });
                 }
                 RenameColumn {
@@ -518,8 +638,37 @@ impl Table {
                     new_column_name,
                 } => {
                     let i = find(&old_column_name)?;
+                    let old = old_column_name.value.to_ascii_lowercase();
+                    let new = new_column_name.value.to_ascii_lowercase();
+                    if options.invisible.remove(&old) {
+                        options.invisible.insert(new.clone());
+                    }
+                    options.prefixes = std::mem::take(&mut options.prefixes)
+                        .into_iter()
+                        .map(|((key, field), len)| {
+                            ((key, if field == old { new.clone() } else { field }), len)
+                        })
+                        .collect();
                     c.columns[i].name = new_column_name.clone();
                     for constraint in &mut c.constraints {
+                        // The default key name is assigned when the index is
+                        // created. Renaming its first column keeps that name.
+                        match constraint {
+                            TableConstraint::Index { name, columns, .. }
+                            | TableConstraint::Unique {
+                                name: None,
+                                index_name: name,
+                                columns,
+                                ..
+                            } if name.is_none()
+                                && columns
+                                    .first()
+                                    .is_some_and(|n| n.value.eq_ignore_ascii_case(&old)) =>
+                            {
+                                *name = columns.first().cloned();
+                            }
+                            _ => {}
+                        }
                         match constraint {
                             TableConstraint::Index { columns, .. }
                             | TableConstraint::PrimaryKey { columns, .. }
@@ -559,9 +708,19 @@ impl Table {
             self.options.original.is_none(),
             "ALTER on extended syntax unsupported",
         )?;
-        let mut new = Table::create(c, options)?;
+        options.invisible.append(&mut changes.invisible);
+        options.prefixes.append(&mut changes.prefixes);
+        options.foreign_index_names = std::mem::take(&mut changes.foreign_index_names);
+        let mut new = Table::rebuild(c, options, retained)?;
+        if check_foreign && new.rules.foreign.len() > retained {
+            require(
+                !changes.no_copy && !changes.lock_none,
+                "1846 0A000 Adding a foreign key requires ALGORITHM=COPY",
+            )?;
+            changes.copy_algorithm = true;
+        }
         for key in self.spatial_keys.iter() {
-            if changes.drop_index.as_ref() == Some(key) {
+            if changes.drop_indexes.contains(key) {
                 continue;
             }
             let fields = self.indexes[key]
@@ -607,9 +766,20 @@ impl Table {
                 c.options
                     .retain(|o| !matches!(o.option, ColumnOption::ForeignKey { .. }));
             }
+            constraints::rebase(
+                &mut ddl,
+                &mut opts,
+                &table_name(&self.ddl().name)?.value,
+                true,
+            )?;
             opts.original = None;
         }
-        let mut copy = Table::create(ddl, opts)?;
+        let retained = ddl
+            .constraints
+            .iter()
+            .filter(|k| matches!(k, TableConstraint::ForeignKey { .. }))
+            .count();
+        let mut copy = Table::rebuild(ddl, opts, retained)?;
         for key in &self.spatial_keys {
             if !copy.indexes.contains_key(key) {
                 copy.spatial(key.clone(), self.indexes[key].fields.clone())?;
@@ -625,7 +795,14 @@ impl Table {
         let mut next = self.clone();
         let mut ddl = self.ddl().clone();
         ddl.name = name;
+        constraints::rebase(
+            &mut ddl,
+            std::rc::Rc::make_mut(&mut next.options),
+            &table_name(&self.ddl().name)?.value,
+            false,
+        )?;
         next.definition = Some(std::rc::Rc::new(ddl));
+        next.rules = std::rc::Rc::new(Rules::bind(&next)?);
         Ok(next)
     }
 }

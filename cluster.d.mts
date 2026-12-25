@@ -1,5 +1,8 @@
-import type { MyLiteDBServer, ServerOptions } from "mylitedb/server";
+import type { MyLiteDBServer, ServerOptions, NodeIdentity } from "mylitedb/server";
 export interface ClusterOptions extends ServerOptions {
+  /** Existing private directory for per-node snapshots and cluster topology. */
+  clusterDir?: string;
+  nodes?: readonly NodeIdentity[];
   replicas?: number;
   coPrimary?: boolean;
 }

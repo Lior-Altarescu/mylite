@@ -38,11 +38,26 @@ impl Table {
                     1
                 }
             }
-            Text | Blob(_) => 10,
+            Text | TinyBlob | Blob(_) | MediumBlob | LongBlob => 10,
             _ => 4,
         };
         require(width <= 65535, "column too large")?;
         Ok(width)
+    }
+    // InnoDB can widen a variable-width column in place only when the
+    // number of bytes used for its length stays the same.
+    pub(super) fn copy_for_type_change(&self, old: &DataType, new: &DataType) -> Result<bool> {
+        if old == new || !self.engine().eq_ignore_ascii_case("INNODB") {
+            return Ok(false);
+        }
+        match (old, new) {
+            (Varchar(_), Varchar(_)) | (Varbinary(_), Varbinary(_)) => {
+                let (a, b) = (self.width(old)?, self.width(new)?);
+                Ok(b < a || (a <= 255 && b > 255))
+            }
+            (Int(_) | Integer(_), Int(_) | Integer(_)) => Ok(false),
+            _ => Ok(true),
+        }
     }
     pub(super) fn layout(&self) -> Result<()> {
         let engine = self.engine();
@@ -69,7 +84,10 @@ impl Table {
             }
             if engine == "MEMORY" {
                 require(
-                    !matches!(c.kind, Text | Blob(_) | JSON),
+                    !matches!(
+                        c.kind,
+                        Text | TinyBlob | Blob(_) | MediumBlob | LongBlob | JSON
+                    ),
                     "1163 42000 The used table type doesn't support BLOB/TEXT columns",
                 )?;
             }
@@ -118,15 +136,22 @@ impl Table {
                 Char(_) | Varchar(_) | Text => self.charset_bytes(),
                 _ => 1,
             };
-            if matches!(c.kind, Text | Blob(_)) {
+            if matches!(c.kind, Text | TinyBlob | Blob(_) | MediumBlob | LongBlob) {
                 require(prefix.is_some(), "TEXT and BLOB keys need a prefix")?;
-                width = 65535;
+                width = crate::binary::width(&c.kind).unwrap_or(65535);
             }
             if let Some(n) = prefix {
                 require(
                     matches!(
                         c.kind,
-                        Text | Blob(_) | Varchar(_) | Char(_) | Binary(_) | Varbinary(_)
+                        Text | TinyBlob
+                            | Blob(_)
+                            | MediumBlob
+                            | LongBlob
+                            | Varchar(_)
+                            | Char(_)
+                            | Binary(_)
+                            | Varbinary(_)
                     ) && n > 0
                         && n <= width / unit,
                     "invalid key prefix",

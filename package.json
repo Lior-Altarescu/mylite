@@ -1,6 +1,6 @@
 {
   "name": "mylitedb",
-  "version": "0.1.0-rc.8",
+  "version": "0.1.0-rc.9",
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",
   "exports": {
@@ -27,9 +27,10 @@
   },
   "scripts": {
     "test": "node verify.mjs",
+    "test:differential": "bash differential/run.sh",
     "test:replication": "node cluster-live.mjs",
     "bench:server": "node server-bench.mjs",
-    "test:server": "node --test server-integration.test.mjs",
+    "test:server": "node --test role-management.test.mjs single-byte.test.mjs set-operations.test.mjs server-integration.test.mjs kill.test.mjs connection-limits.test.mjs replication.test.mjs binlog.test.mjs packet-fragmentation.test.mjs change-user.test.mjs compression.test.mjs long-data.test.mjs cursor.test.mjs tls.test.mjs classic-commands.test.mjs query-attributes.test.mjs connect-attributes.test.mjs binary-values.test.mjs local-infile.test.mjs",
     "bench": "node bench.mjs"
   },
   "files": [
@@ -53,6 +54,10 @@
     "live-results.txt",
     "bench.mjs",
     "tcp.mjs",
+    "binlog-import.mjs",
+    "binlog-json.mjs",
+    "binlog-gtid.mjs",
+    "binlog-ddl.mjs",
     "server.d.mts",
     "cluster.mjs",
     "cluster.d.mts",

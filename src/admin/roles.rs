@@ -1,6 +1,6 @@
 use super::*;
 type Users = BTreeMap<Account, User>;
-fn accounts(mut t: &[Token]) -> Result<Vec<Account>> {
+pub(super) fn accounts(mut t: &[Token]) -> Result<Vec<Account>> {
     let mut out = vec![];
     loop {
         let (a, tail) = account(t)?;
@@ -11,7 +11,10 @@ fn accounts(mut t: &[Token]) -> Result<Vec<Account>> {
         t = tail.strip_prefix(&[Token::Comma]).ok_or(INVALID)?;
     }
 }
-fn closure(users: &Users, start: impl IntoIterator<Item = Account>) -> BTreeSet<Account> {
+pub(super) fn closure(
+    users: &Users,
+    start: impl IntoIterator<Item = Account>,
+) -> BTreeSet<Account> {
     let mut stack: Vec<_> = start.into_iter().collect();
     let mut seen = BTreeSet::new();
     while let Some(role) = stack.pop() {
@@ -31,7 +34,7 @@ pub(super) fn remove(users: &mut Users, key: &Account) {
     }
 }
 impl Server {
-    fn principal(&self) -> Account {
+    pub(crate) fn principal(&self) -> Account {
         self.account
             .clone()
             .unwrap_or_else(|| ("root".into(), "localhost".into()))
@@ -52,6 +55,24 @@ impl Server {
         let mut access = User::default();
         for role in closure(&s.users, roles.iter().cloned()) {
             if let Some(u) = s.users.get(&role) {
+                for (key, grants) in &u.columns {
+                    for (action, names) in grants {
+                        access
+                            .columns
+                            .entry(key.clone())
+                            .or_default()
+                            .entry(action.clone())
+                            .or_default()
+                            .extend(names.iter().cloned());
+                    }
+                }
+                for (key, rights) in &u.routine_grants {
+                    access
+                        .routine_grants
+                        .entry(key.clone())
+                        .or_default()
+                        .extend(rights);
+                }
                 for (k, g) in &u.grants {
                     access
                         .grants
@@ -94,7 +115,7 @@ fn selected(t: &[Token], user: &User, session: bool) -> Result<BTreeSet<Account>
         if t.len() > 1 {
             require(session && kw(t, 1) == "EXCEPT", INVALID)?;
             for a in accounts(&t[2..])? {
-                require(all.remove(&a), "3530 HY000 Role is not granted")?
+                all.remove(&a);
             }
         }
         return Ok(all);
@@ -103,6 +124,41 @@ fn selected(t: &[Token], user: &User, session: bool) -> Result<BTreeSet<Account>
     require(chosen.is_subset(&all), "3530 HY000 Role is not granted")?;
     Ok(chosen)
 }
+impl State {
+    // Account changes already hold the state borrow. Resolve the actor against
+    // that same snapshot, including privileges from currently active roles.
+    pub(super) fn can_manage(&self, server: &Server, target: &Account) -> Result<()> {
+        if self
+            .users
+            .get(target)
+            .is_some_and(|u| u.permits("SYSTEM_USER", "*", "*"))
+        {
+            require(self.has_right(server, "SYSTEM_USER"), DENIED)?;
+        }
+        Ok(())
+    }
+
+    fn has_right(&self, server: &Server, right: &str) -> bool {
+        server.account.as_ref().is_none_or(|actor| {
+            self.users.get(actor).is_some_and(|u| {
+                u.permits(right, "*", "*") || server.role_access.permits(right, "*", "*")
+            })
+        })
+    }
+
+    pub(super) fn can_delegate(&self, server: &Server, role: &Account) -> Result<()> {
+        require(
+            self.has_right(server, "ROLE_ADMIN")
+                || self
+                    .users
+                    .get(&server.principal())
+                    .is_some_and(|u| u.roles.get(role) == Some(&true)),
+            DENIED,
+        )?;
+        self.can_manage(server, role)
+    }
+}
+
 impl Database {
     pub(super) fn role_command(&mut self, t: &[Token]) -> Result<Value> {
         let ok = json!({"affectedRows":0});
@@ -115,15 +171,27 @@ impl Database {
             self.server.activate(roles);
             return Ok(ok);
         }
-        let admin = self.is_admin();
+        let admin = self.has_global_privilege("CREATE USER");
         self.check_write()?;
         if self.transaction.is_some() {
             self.finish_pending()?
         }
+        self.require_writable_ddl()?;
         let mut state = self.server.state.borrow_mut();
         let mut users = state.users.clone();
         if op == "CREATE" || op == "DROP" {
-            require(admin, DENIED)?;
+            require(
+                admin
+                    || state.has_right(
+                        &self.server,
+                        if op == "CREATE" {
+                            "CREATE ROLE"
+                        } else {
+                            "DROP ROLE"
+                        },
+                    ),
+                DENIED,
+            )?;
             let mut tail = &t[2..];
             let optional = kw(tail, 0) == "IF";
             if optional {
@@ -150,6 +218,7 @@ impl Database {
                         },
                     );
                 } else {
+                    state.can_manage(&self.server, &a)?;
                     remove(&mut users, &a)
                 }
             }
@@ -174,6 +243,7 @@ impl Database {
                 require(kw(t, 2) == "ROLE" && n > 3, INVALID)?;
                 for a in targets {
                     require(admin || a == me, DENIED)?;
+                    state.can_manage(&self.server, &a)?;
                     let u = users
                         .get_mut(&a)
                         .ok_or("3523 HY000 Unknown authorization ID")?;
@@ -182,20 +252,14 @@ impl Database {
             } else {
                 require(n > 1, INVALID)?;
                 for role in accounts(&t[1..n])? {
-                    require(
-                        admin
-                            || state
-                                .users
-                                .get(&me)
-                                .is_some_and(|u| u.roles.get(&role) == Some(&true)),
-                        DENIED,
-                    )?;
+                    state.can_delegate(&self.server, &role)?;
                     require(
                         users.contains_key(&role),
                         "3523 HY000 Unknown authorization ID",
                     )?;
                     let inherited = closure(&users, [role.clone()]);
                     for a in &targets {
+                        state.can_manage(&self.server, a)?;
                         let u = users
                             .get_mut(a)
                             .ok_or("3523 HY000 Unknown authorization ID")?;
@@ -212,6 +276,10 @@ impl Database {
                     }
                 }
             }
+        }
+        if op == "DROP" {
+            state.usage.retain(|key, _| users.contains_key(key));
+            state.failed_logins.retain(|key, _| users.contains_key(key));
         }
         state.users = users;
         state.generation += 1;

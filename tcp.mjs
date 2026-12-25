@@ -27,18 +27,20 @@ export class MyLiteDBServer {
   #conn;
   #online = true;
   get online() {
-    return this.#online;
+    return this.#online && !this.owner.closed;
   }
   static async start(options = {}) {
     return (await launch(options, 0))[0];
   }
-  constructor(owner, index, connectionOptions) {
+  constructor(owner, index, connectionOptions, identity = {}) {
+    this.alias = identity.alias;
+    this.advertisedPort = identity.advertisedPort ?? connectionOptions.port;
     this.owner = owner;
     this.index = index;
     this.connectionOptions = Object.freeze(connectionOptions);
   }
   getHost() {
-    return this.connectionOptions.host;
+    return this.alias ?? this.connectionOptions.host;
   }
   getPort() {
     return this.port;
@@ -79,7 +81,7 @@ export class MyLiteDBServer {
   }
   async connect(options = {}) {
     if (this.owner.closed) throw Error("Server stopped");
-    if (!this.#online) throw Error("Node offline");
+    if (!this.#online) throw Object.assign(Error("Node offline"), {code:"MYLITEDB_NODE_OFFLINE"});
     const { default: mysql } = await import("mysql2/promise");
     return mysql.createConnection({ ...this.connectionOptions, ...options });
   }
@@ -102,6 +104,23 @@ export class MyLiteDBServer {
       if (e.fatal || conn.connection?._closing) this.#conn = undefined;
       throw e;
     }
+  }
+  async getBinlogCheckpoint(channel) {
+    if (typeof channel !== "string" || !/^[a-zA-Z0-9_.-]{1,64}$/.test(channel))
+      throw Error("Invalid checkpoint name");
+    return (await this.owner.control(this.index, "readCheckpoint", {channel})).cursor;
+  }
+  async pullBinlog(source, cursor, options) {
+    const { pullBinlog } = await import("./binlog-import.mjs");
+    return pullBinlog(this, source, cursor, options);
+  }
+  async *followBinlog(connect, cursor, options) {
+    const { followBinlog } = await import("./binlog-import.mjs");
+    yield* followBinlog(this, connect, cursor, options);
+  }
+  async applyBinlog(bytes) {
+    const { applyBinlog } = await import("./binlog-import.mjs");
+    return applyBinlog(this, bytes);
   }
   async crash() {
     await this.owner.control(this.index, "crash");
@@ -135,6 +154,65 @@ export class MyLiteDBServer {
     return this.owner.stop();
   }
 }
+// Serialize attachment and removal, including simultaneous start() calls. Each
+// standalone server owns its listener and pools, while sharing a wire process.
+const hosts = new Map();
+let pending = Promise.resolve();
+function serialize(operation) {
+  const result = pending.then(operation);
+  pending = result.catch(() => {});
+  return result;
+}
+
+function attach(host, index, port, config) {
+  host.active.add(index);
+  let stopping;
+  const owner = {
+    get closed() { return !!stopping || host.closed; },
+    pid: host.pid,
+    pools: host.pools,
+    closePools: host.closePools.bind(host),
+    control(...args) {
+      if (this.closed) throw Error("Server stopped");
+      return host.control(...args);
+    },
+    stop() {
+      return stopping ??= serialize(async () => {
+        host.active.delete(index);
+        if (!host.active.size) {
+          if (hosts.get(host.path) === host) hosts.delete(host.path);
+          await host.stop();
+        } else if (!host.closed) {
+          await host.control(index, "remove");
+          await host.closePools(index);
+        }
+      });
+    },
+  };
+  const { user, password, database } = config;
+  return new MyLiteDBServer(owner, index, {
+    host: "127.0.0.1", port, user, password, database,
+  }, config.nodes[0]);
+}
+
+function identities(options, count) {
+  const nodes = options.nodes ?? Array.from({length: count}, (_, i) => i ? {} : options);
+  if (!Array.isArray(nodes) || nodes.length !== count)
+    throw RangeError("Expected one identity per node");
+  const seen = new Set(["localhost", "127.0.0.1"]);
+  return nodes.map(({ alias, advertisedPort }) => {
+    if (alias === undefined && advertisedPort === undefined) return {};
+    if (typeof alias !== "string" || !/^[a-z0-9][a-z0-9_.-]{0,252}$/i.test(alias) ||
+        seen.has(alias.toLowerCase()))
+      throw Error("Invalid or duplicate replication alias");
+    seen.add(alias.toLowerCase());
+    advertisedPort ??= 3306;
+    if (!Number.isInteger(advertisedPort) || advertisedPort < 1 || advertisedPort > 65535)
+      throw RangeError("Invalid advertised port");
+    return { alias, advertisedPort };
+  });
+}
+
 export async function launch(options, replicas) {
   const {
     version = "8.4",
@@ -157,11 +235,12 @@ export async function launch(options, replicas) {
   )
     throw RangeError("Invalid port or replica count");
   if (
-    [user, password, database].some(
+    typeof password !== "string" || password.includes("\0") ||
+    [user, database].some(
       (v) => typeof v !== "string" || !v || v.includes("\0"),
     )
   )
-    throw Error("Expected nonempty user, password and database");
+    throw Error("Expected nonempty user and database and a string password");
   if (options.initSql !== undefined && options.initFile !== undefined)
     throw Error("Choose initSql or initFile");
   const initSql =
@@ -170,7 +249,70 @@ export async function launch(options, replicas) {
       : await readFile(options.initFile, "utf8");
   if (initSql !== undefined && typeof initSql !== "string")
     throw TypeError("Expected SQL text");
-  const child = spawn(executable(options.executable), ["--tcp"], {
+  if (options.binlog !== undefined && typeof options.binlog !== "boolean")
+    throw TypeError("Expected a boolean binlog option");
+  if (options.binlogAccounts !== undefined && typeof options.binlogAccounts !== "boolean")
+    throw TypeError("Expected a boolean binlogAccounts option");
+  if (options.disconnectOnExpiredPassword !== undefined && typeof options.disconnectOnExpiredPassword !== "boolean")
+    throw TypeError("Expected a boolean disconnectOnExpiredPassword option");
+  if (options.binlogAccounts && !options.binlog)
+    throw TypeError("binlogAccounts requires binlog to be enabled");
+  let tls;
+  if (options.tls !== undefined) {
+    const { cert, key, ca, required = false } = options.tls ?? {};
+    if (!cert || !key || (ca !== undefined && (typeof ca !== "string" || !ca)) || typeof required !== "boolean")
+      throw TypeError("Expected TLS cert and key paths and an optional boolean required");
+    tls = { cert: resolve(cert), key: resolve(key), ca: ca === undefined ? undefined : resolve(ca), required };
+  }
+  let clusterDir;
+  if (options.clusterDir !== undefined) {
+    if (!replicas || typeof options.clusterDir !== "string" || !options.clusterDir.trim())
+      throw TypeError("Expected a cluster directory path and at least one replica");
+    clusterDir = resolve(options.clusterDir);
+  }
+  let dataDir;
+  if (options.dataDir !== undefined) {
+    if (replicas) throw TypeError("Table storage requires a standalone server");
+    if (typeof options.dataDir !== "string" || !options.dataDir.trim())
+      throw TypeError("Expected a data directory path");
+    dataDir = resolve(options.dataDir);
+  }
+  let persistedGlobalsDir;
+  if (options.persistedGlobalsDir !== undefined) {
+    if (replicas) throw TypeError("Persisted globals require a standalone server");
+    if (typeof options.persistedGlobalsDir !== "string" || !options.persistedGlobalsDir.trim())
+      throw TypeError("Expected a persisted globals directory path");
+    persistedGlobalsDir = resolve(options.persistedGlobalsDir);
+  }
+  const path = executable(options.executable);
+  const config = { version, port, database, user, password, replicas, coPrimary,
+    initSql, tls, dataDir, clusterDir, persistedGlobalsDir, binlog: options.binlog, binlogAccounts: options.binlogAccounts,
+    ...(options.disconnectOnExpiredPassword === undefined ? {} : { disconnectOnExpiredPassword: options.disconnectOnExpiredPassword }),
+    nodes: identities(options, replicas + 1), standalone: replicas === 0 };
+  if (replicas) return startHost(path, config);
+  return serialize(async () => {
+    const host = hosts.get(path);
+    if (!host || host.closed) return startHost(path, config);
+    const { index, ports, tls: enabled, persistedGlobals, tableStorage } = await host.control(0, "add", config);
+    if (dataDir && !tableStorage) {
+      await host.control(index, "remove");
+      throw Error("Wire executable lacks table storage support");
+    }
+    if (persistedGlobalsDir && !persistedGlobals) {
+      await host.control(index, "remove");
+      throw Error("Wire executable lacks persisted globals support");
+    }
+    if (tls && !enabled) {
+      await host.control(index, "remove");
+      throw Error("Wire executable lacks TLS support");
+    }
+    return [attach(host, index, ports[0], config)];
+  });
+}
+
+async function startHost(path, config) {
+  const { user, password, database } = config;
+  const child = spawn(path, ["--tcp"], {
     stdio: ["pipe", "pipe", "inherit"],
   });
   const lines = createInterface({ input: child.stdout })[
@@ -219,27 +361,33 @@ export async function launch(options, replicas) {
     const task = queue.then(async () => {
       if (owner.closed) throw Error("Server stopped");
       child.stdin.write(JSON.stringify({ id, action, value }) + "\n");
-      const { error } = await next();
-      if (error) throw Error(error);
+      const response = await next();
+      if (response.error) throw Error(response.error);
+      return response;
     });
     queue = task.catch(() => {});
     return task;
   };
   try {
-    child.stdin.write(
-      JSON.stringify({
-        version,
-        port,
-        database,
-        user,
-        password,
-        replicas,
-        coPrimary,
-        initSql,
-      }) + "\n",
-    );
-    const { ports, error } = await next();
+    child.stdin.write(JSON.stringify(config) + "\n");
+    const { ports, error, standalone, tls, persistedGlobals, tableStorage, primary } = await next();
     if (error) throw Error(error);
+    if (config.clusterDir) {
+      if (!Number.isInteger(primary) || primary < 0 || primary >= ports.length)
+        throw Error("Wire executable lacks cluster storage support");
+      owner.primaryIndex = primary;
+    }
+    if (config.dataDir && !tableStorage)
+      throw Error("Wire executable lacks table storage support");
+    if (config.persistedGlobalsDir && !persistedGlobals)
+      throw Error("Wire executable lacks persisted globals support");
+    if (config.tls && !tls) throw Error("Wire executable lacks TLS support");
+    if (standalone && config.standalone) {
+      owner.path = path;
+      owner.active = new Set();
+      hosts.set(path, owner);
+      return [attach(owner, 0, ports[0], config)];
+    }
     return ports.map(
       (port, index) =>
         new MyLiteDBServer(owner, index, {
@@ -248,7 +396,7 @@ export async function launch(options, replicas) {
           user,
           password,
           database,
-        }),
+        }, config.nodes[index]),
     );
   } catch (e) {
     child.kill();
