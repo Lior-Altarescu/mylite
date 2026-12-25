@@ -13,7 +13,7 @@ mylitedb is a Rust database for automated tests. The same engine runs inside Nod
 
 [Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [TCP and replication](#tcp-and-replication) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylitedb/releases)
 
-> **[mylitedb 0.1.0-rc.9](https://github.com/Lior-Altarescu/mylitedb/releases/tag/v0.1.0-rc.9)** · npm `next`
+> **[mylitedb 0.1.0-rc.9](https://github.com/Lior-Altarescu/mylitedb/tree/v0.1.0-rc.9)** · npm `next`
 >
 > mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
 

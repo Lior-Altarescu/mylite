@@ -5,7 +5,8 @@ if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)) {
   throw new Error("Expected a release version");
 }
 const channel = version.includes("-") ? "next" : "latest";
-const release = "https://github.com/Lior-Altarescu/mylitedb/releases/tag/v" + version;
+const route = version === "0.1.0-rc.9" ? "tree" : "releases/tag";
+const release = `https://github.com/Lior-Altarescu/mylitedb/${route}/v${version}`;
 const notice = `> **[mylitedb ${version}](${release})** · npm \`${channel}\``;
 let text = readFileSync("README.md", "utf8");
 
