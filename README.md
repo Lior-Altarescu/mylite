@@ -1,116 +1,160 @@
-![mylitedb — two tests share a starting inventory of five pens. One sells two and the other still has five.](docs/assets/overview.svg)
+# MyLiteDB — In-memory MySQL for tests
 
-[![npm](https://img.shields.io/npm/v/mylitedb/next?label=npm%20next)](https://www.npmjs.com/package/mylitedb)
-[![Rust](https://img.shields.io/badge/engine-Rust-b45309)](Cargo.toml)
-[![MySQL comparisons](https://img.shields.io/badge/MySQL-8.4%20%7C%209.7%20%7C%2026.7%20%7C%2026.10-087e77)](COMPATIBILITY.md#server-and-cluster-comparisons)
-[![License](https://img.shields.io/badge/license-MIT-854dcb)](LICENSE)
+[![npm next](https://img.shields.io/npm/v/mylitedb/next?label=npm%20next)](https://www.npmjs.com/package/mylitedb?activeTab=versions)
+[![npm downloads](https://img.shields.io/npm/dm/mylitedb)](https://www.npmjs.com/package/mylitedb)
+[![MySQL comparisons](https://github.com/Lior-Altarescu/mylitedb/actions/workflows/differential.yml/badge.svg)](https://github.com/Lior-Altarescu/mylitedb/actions/workflows/differential.yml)
+[![TypeScript](https://img.shields.io/badge/TypeScript-types_included-3178c6)](https://github.com/Lior-Altarescu/mylitedb/blob/main/index.d.mts)
+[![License](https://img.shields.io/badge/license-MIT-168565)](https://github.com/Lior-Altarescu/mylitedb/blob/main/LICENSE)
 
-# mylitedb
+Start a temporary database from Node.js, connect your application with `mysql2`, and stop the server when the test ends. MyLiteDB picks a free local port and includes the server binary in the npm package. You don't need Docker or a MySQL installation.
 
-Load a MySQL test fixture once. Give every test an independent copy with `fork()`, or open two sessions against the same data to test transaction visibility and row locks.
-
-mylitedb is a Rust database for automated tests. The same engine runs inside Node.js and browsers through WebAssembly, or as a local server for MySQL clients. No Docker, MySQL installation or runtime npm dependencies are required for the embedded API.
-
-[Quick start](#quick-start) · [Run a SQL file](#run-a-sql-file) · [TCP and replication](#tcp-and-replication) · [How it works](#how-it-works) · [Performance](#performance) · [Compatibility](#compatibility) · [User guide](GUIDE.md) · [Releases](https://github.com/Lior-Altarescu/mylitedb/releases)
+If you only need SQL, run the same Rust engine inside Node.js or a browser with WebAssembly. Load your fixtures once and call `fork()` to give each test an independent copy.
 
 > **[mylitedb 0.1.0-rc.9](https://github.com/Lior-Altarescu/mylitedb/tree/v0.1.0-rc.9)** · npm `next`
 >
-> mylitedb implements a subset of MySQL. Keep real MySQL in your integration suite for version-specific behavior, migrations and concurrency.
+> MyLiteDB implements a subset of MySQL 8.4 and newer. Keep real MySQL tests for [behaviors your application depends on](#compatibility).
 
-### New in rc.9
+## See it in action
 
-- Compare query results with `INTERSECT` and `EXCEPT`. Use `ALL` to preserve duplicate counts.
-- Test migrations with grouped column additions, invisible columns and unique prefix indexes.
-- Assign default roles when creating users and test privilege boundaries with `ROLE_ADMIN` and `SYSTEM_USER`.
-- Convert text across 25 single-byte character sets and compare values using 39 single-byte collation weight tables.
-- Stop a replica before or after a GTID boundary and replay `ENUM` and `SET` row changes from MySQL.
+One test sells two pens. The other test and the original fixture still have five.
 
-See the [compatibility roadmap](docs/mysql-roadmap.md) for tested behavior and remaining gaps.
+[![Animated demo showing stock starting at five pens in both forks. Test A sells two, leaving three there and five in the seed and test B.](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/docs/assets/fork.gif)](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/examples/fork.mp4)
 
-**Breaking change in rc.6** · Update Node.js imports and constructor calls to `MyLiteDB`. In browsers, use `initMyLiteDB`. The previous export names have been removed.
+[Download the 13-second MP4](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/examples/fork.mp4) · [View the example code](https://github.com/Lior-Altarescu/mylitedb/blob/main/examples/fork.mjs) · [Read the test](#test-with-a-reusable-fixture)
 
-## Quick start
+## Table of contents
 
-Install [`mylitedb` from npm](https://www.npmjs.com/package/mylitedb) in your Node.js project. The package includes TypeScript declarations and WebAssembly builds for Node and browsers. It has no runtime dependencies or install scripts.
+- [Installation](#installation)
+  - [Requirements](#requirements)
+  - [Choose an entry point](#choose-an-entry-point)
+- [Usage](#usage)
+  - [Start a server](#start-a-server)
+  - [Server options](#server-options)
+  - [Load a fixture and connect an application](#load-a-fixture-and-connect-an-application)
+  - [TCP and replication](#tcp-and-replication)
+  - [Test with a reusable fixture](#test-with-a-reusable-fixture)
+  - [Run a SQL file](#run-a-sql-file)
+  - [Load SQL in a browser](#load-sql-in-a-browser)
+- [Compatibility](#compatibility) · [Performance](#performance)
+- [Documentation](#documentation) · [Contributing](#contributing) · [License](#license)
+
+## Installation
+
+For a local MySQL-compatible server, install MyLiteDB and its optional Node.js driver together.
 
 ```sh
-npm install -D mylitedb
+npm install --save-dev mylitedb@0.1.0-rc.9 mysql2
 ```
 
-The default install follows `latest`. Use `mylitedb@next` for the preview channel. Pin the exact version below to keep test runs reproducible as the tags move.
+For embedded tests or browser projects, install just MyLiteDB.
 
 ```sh
 npm install --save-dev --save-exact mylitedb@0.1.0-rc.9
 ```
 
-The package name is `mylitedb` in both environments. Use `mylitedb/browser` for browser imports.
+Use `mylitedb@next` to follow prereleases. The examples below use ES modules and top-level `await`. Save each example in its own `.mjs` file.
 
-## Run a SQL file
+### Requirements
 
-Save [`stock.sql`](examples/stock.sql) and [`run-file.mjs`](examples/run-file.mjs) in the same directory. The script reads the SQL file as UTF-8, runs both statements in memory, then sells two pens and reads back the inventory.
+- **Node.js** — The release workflow tests Node.js 24. TypeScript declarations are included.
+- **Native server** — Linux or macOS on x64 or ARM64, or Windows on x64. The server helpers use `mysql2`.
+- **Embedded engine** — A WebAssembly-capable runtime. The embedded API has no runtime npm dependencies.
 
-```sql
-CREATE TABLE stock (
-  sku VARCHAR(16) PRIMARY KEY,
-  qty INT NOT NULL
-);
-INSERT INTO stock (sku, qty) VALUES ('pen', 5), ('pad', 8);
-```
+### Choose an entry point
+
+| I want to… | Import | Start with |
+| --- | --- | --- |
+| Use my existing MySQL client or ORM | `mylitedb/server` | `await MyLiteDBServer.start()` |
+| Start and clean up a server for one test | `mylitedb/testing` | `withServer()` |
+| Test replication or failover | `mylitedb/testing` | `withCluster()` |
+| Run SQL in Node.js without a socket | `mylitedb` | `new MyLiteDB()` |
+| Run SQL in a browser | `mylitedb/browser` | `await initMyLiteDB()` |
+
+## Usage
+
+### Start a server
+
+Pass `server.connectionOptions` to your existing client. For a library that accepts a MySQL URI, use `server.getConnectionUri()`. Keep the URI private because it contains the generated password.
 
 ```js
-import { readFile } from 'node:fs/promises';
-import { MyLiteDB } from 'mylitedb';
+import mysql from 'mysql2/promise';
+import { MyLiteDBServer } from 'mylitedb/server';
 
-const file = process.argv[2] ?? new URL('./stock.sql', import.meta.url);
-const sql = await readFile(file, 'utf8');
-const db = new MyLiteDB();
+const server = await MyLiteDBServer.start({ database: 'shop' });
 try {
-  db.exec(sql);
-  db.query('UPDATE stock SET qty = qty - ? WHERE sku = ?', [2, 'pen']);
-  const { rows } = db.query('SELECT sku, qty FROM stock ORDER BY sku');
-  console.log(JSON.stringify(rows));
+  const client = await mysql.createConnection(server.connectionOptions);
+  try {
+    await client.query('CREATE TABLE items (id INT PRIMARY KEY, qty INT)');
+    await client.execute('INSERT INTO items VALUES (?, ?)', [7, 12]);
+    const [rows] = await client.execute('SELECT qty FROM items WHERE id = ?', [7]);
+    console.log(rows); // [{ qty: 12 }]
+  } finally {
+    await client.end();
+  }
 } finally {
-  db.close();
+  await server.stop();
 }
 ```
 
-```sh
-node run-file.mjs
-```
+### Server options
 
-Expected output
+| Option | What it controls |
+| --- | --- |
+| `version` | MySQL profile. Choose `8.4`, `9.7`, `26.7` or `26.10`. Servers default to `8.4` and embedded databases to `26.10`. |
+| `database` | Database available when the first client connects. |
+| `port` | TCP port. Omit it to let the OS choose an available port. |
+| `initSql` or `initFile` | SQL text or a fixture file to load before the server is ready. |
+| `dataDir` | Private directory for [standalone snapshots](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#base-tables-across-processes). |
+| `tls` | Certificate and key paths for [encrypted connections](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#tls-for-local-tests). |
+| `binlog` | Capture supported changes for [binary log replay](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#exporting-committed-row-events). |
 
-```json
-[{"qty":8,"sku":"pad"},{"qty":3,"sku":"pen"}]
-```
+See [ServerOptions](https://github.com/Lior-Altarescu/mylitedb/blob/main/server.d.mts) and [ClusterOptions](https://github.com/Lior-Altarescu/mylitedb/blob/main/cluster.d.mts) for the complete option lists.
 
-To use another fixture with the same table and columns, run `node run-file.mjs ./fixtures/stock.sql`. For a different schema, change the two queries to match. The SQL file stays unchanged. Closing the database discards the in-memory data.
+### Load a fixture and connect an application
 
-- `db.exec(sql)` runs a script and returns one result per statement. Only run scripts you trust. If a statement fails, earlier writes may already have committed.
-- `db.query(sql, args)` runs one statement. Bind input values with `?` placeholders.
-### Load SQL in a browser
-
-Serve `stock.sql` alongside your page. In a browser project that resolves npm imports, fetch the script from the same origin and check the response before executing it.
+Use `withServer` for automatic cleanup, including when an assertion fails. This example loads [stock.sql](https://github.com/Lior-Altarescu/mylitedb/blob/main/examples/stock.sql) from the same directory as the test and uses a managed pool.
 
 ```js
-import { initMyLiteDB } from 'mylitedb/browser';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { withServer } from 'mylitedb/testing';
 
-const MyLiteDB = await initMyLiteDB();
-const response = await fetch('./stock.sql');
-if (!response.ok) throw new Error(`HTTP ${response.status}`);
-const db = new MyLiteDB();
-try {
-  db.exec(await response.text());
-  console.log(db.query('SELECT qty FROM stock WHERE sku = ?', ['pen']).rows);
-  // [{ qty: 5 }]
-} finally {
-  db.close();
-}
+test('the fixture contains five pens', async () => {
+  await withServer(async server => {
+    const pool = await server.createPool({ connectionLimit: 4 });
+    const [rows] = await pool.execute('SELECT qty FROM stock WHERE sku = ?', ['pen']);
+    assert.equal(rows[0].qty, 5);
+  }, { initFile: new URL('./stock.sql', import.meta.url) });
+});
 ```
 
-For a local file selected through an `<input type="file">`, skip the fetch and use `db.exec(await file.text())` with the selected `File` object. The embedded API accepts SQL text, so your application controls file and network access.
+For Jest or Vitest, use the test runner's own `test` import. If your setup already uses a container builder, see [MyLiteDBContainer](https://github.com/Lior-Altarescu/mylitedb/blob/main/docs/testing-patterns.md#connect-an-application-with-mylitedbcontainer).
 
-## Test with a reusable fixture
+### TCP and replication
+
+Start a primary and two replicas. Pause one replica, insert a row on the primary, and check the replica before and after catch-up. Promote it only after replication finishes.
+
+```js
+import assert from "node:assert/strict";
+import { withCluster } from "mylitedb/testing";
+
+await withCluster(async (cluster) => {
+  const { primary, replicas: [replica] } = cluster;
+  await primary.query("CREATE TABLE items (id INT PRIMARY KEY)");
+  await replica.stopReplication();
+  await primary.query("INSERT INTO items VALUES (7)");
+  assert.deepEqual(await replica.query("SELECT * FROM items"), []);
+  await replica.startReplication();
+  await cluster.waitForReplication();
+  assert.deepEqual(await replica.query("SELECT * FROM items"), [{ id: 7 }]);
+  await cluster.promote(0);
+  assert.equal(cluster.primary, replica);
+}, { version: "8.4", replicas: 2 });
+```
+
+The local cluster runs in one process. You can [configure independent servers with SQL](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#replication-between-test-servers), [follow a running MySQL source](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#following-a-running-mysql-source) or [replay additive migrations](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#replaying-additive-migrations).
+
+### Test with a reusable fixture
 
 Save the following as `stock.test.mjs` and run `node --test stock.test.mjs`.
 
@@ -139,234 +183,87 @@ test('selling two pens changes only the first fork', t => {
 });
 ```
 
-## When should I use a fork?
+Use `fork()` for independent tests. Use `session()` when two clients should share committed rows. See [transaction and session behavior](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#transactions-and-scripts).
 
-| Test goal | API | What happens to a committed sale? |
-| --- | --- | --- |
-| Reuse a fixture across independent tests | `seed.fork()` | The sale stays in that copy. The next fork still starts with five pens. |
-| Test two clients using the same inventory | `writer.session()` | The second client can read the sale after commit in a fresh transaction. |
-| Undo a step within one transaction | `SAVEPOINT` and `ROLLBACK TO` | Only changes retained at commit reach other clients. |
+### Run a SQL file
 
-A fork shares unchanged data with the seed. You can create a fork for each test, then open two sessions inside that fork to test concurrency without changing the next test’s starting inventory.
+Save [stock.sql](https://github.com/Lior-Altarescu/mylitedb/blob/main/examples/stock.sql) and [run-file.mjs](https://github.com/Lior-Altarescu/mylitedb/blob/main/examples/run-file.mjs) together. Run `node run-file.mjs` to load the fixture and sell two pens.
 
-## What can another session see?
+```json
+[{"qty":8,"sku":"pad"},{"qty":3,"sku":"pen"}]
+```
 
-Append this test to the same file. Both connections share committed state. With autocommit disabled, the writer sees its own update while the reader still sees five pens.
+Use `db.exec(sql)` for a script and `db.query(sql, args)` for one statement with bound values.
+
+### Load SQL in a browser
+
+Serve `stock.sql` alongside your page. In a browser project that resolves npm imports, fetch the script from the same origin and check the response before executing it.
 
 ```js
-test('a rolled-back sale never becomes visible to another session', t => {
-  const writer = seed.fork();
-  const reader = writer.session();
-  t.after(() => { reader.close(); writer.close(); });
+import { initMyLiteDB } from 'mylitedb/browser';
 
-  writer.query('SET autocommit = 0');
-  writer.query("UPDATE stock SET qty = qty - 2 WHERE sku = 'pen'");
-  assert.deepEqual([quantity(writer), quantity(reader)], [3, 5]);
-
-  writer.query('ROLLBACK');
-  assert.deepEqual([quantity(writer), quantity(reader)], [5, 5]);
-});
-```
-
-## How it works
-
-| Engineering decision | What it buys | Trade-off |
-| --- | --- | --- |
-| [Persistent row and index trees](src/table.rs) | A fork shares existing nodes. A write copies the paths it changes. | Long-lived forks retain older nodes. |
-| [Statement execution on a draft](src/lib.rs) | A failed multi-row insert leaves the previous rows and indexes intact. | Cross-table constraint checks can add work to a write. |
-| [Transaction snapshots and savepoints](src/transaction.rs) | Rollback restores earlier tree roots. Disjoint writes can merge at commit. | Snapshot timing and conflict handling differ from InnoDB. |
-| [Compiled procedure steps](src/program/procedure.rs) | Each call gets fresh local values. Conditional branches and loops reuse parsed expressions. | Parameters support integers, decimals, text and temporal types. Each call has a 100,000-step limit. |
-| [One engine owner for socket clients](wire/src/main.rs) | Separate client connections can contend for row locks. The server detects two-writer deadlocks. | SQL execution is serialized. This design targets deterministic tests. |
-
-### A bug the comparison tests caught
-
-A procedure selected a row into a local variable, then assigned its value to an output parameter. The first implementation returned the correct output but reported zero affected rows. All three reference servers reported one. Local assignments now preserve the preceding statement’s row count. The [phase 41 regression](changes-live.mjs) checks both the count and the output. [Try a procedure with an output parameter](GUIDE.md#calling-an-integer-procedure).
-
-
-## Choose an entry point
-
-| Environment | How to start |
-| --- | --- |
-| Node.js | Import `MyLiteDB` from `mylitedb`. The embedded API is synchronous. |
-| Browser | Import `initMyLiteDB` from `mylitedb/browser`, then call `const MyLiteDB = await initMyLiteDB()`. Serve the WASM file with the application/wasm MIME type. |
-| Rust | Use the [source crate](Cargo.toml) as a path dependency. Start with `Database::new()` and `execute(sql, &[])`. |
-| mysql2 or an ORM | Start a loopback listener with `MyLiteDBServer.start()` or [use a private Unix socket](GUIDE.md#connect-a-mysql-driver). |
-| Replication tests | Use `MyLiteDBCluster` for independent nodes, source changes and promotion. |
-
-MySQL **8.4** is the minimum. The available profiles are `8.4`, `9.7`, `26.7` and `26.10`. The embedded API defaults to 26.10. The TCP and cluster helpers default to 8.4.
-
-## TCP and replication
-
-Starting with rc.8, the npm package includes native test servers for Linux and macOS on x64 and arm64, plus Windows x64. Install `mysql2` alongside the package for the Node server helpers. The embedded and browser APIs still work without a driver.
-
-```sh
-npm install --save-dev mylitedb@0.1.0-rc.9 mysql2
-```
-
-Start a server on an available loopback port. Supply the returned connection options to the same client your application uses.
-
-```js
-import mysql from "mysql2/promise";
-import { withServer } from "mylitedb/testing";
-
-await withServer(async (server) => {
-  const client = await mysql.createConnection(server.connectionOptions);
-  try {
-    await client.query("CREATE TABLE items (id INT PRIMARY KEY)");
-    await client.execute("INSERT INTO items VALUES (?)", [7]);
-    const [rows] = await client.query("SELECT * FROM items");
-    console.log(rows); // [{ id: 7 }]
-  } finally {
-    await client.end();
-  }
-}, { version: "8.4", database: "shop" });
-```
-
-### Load a fixture and connect an application
-
-For a test suite that expects a MySQL host and port, use the Node test helper. It starts a native process on loopback. The following example loads a UTF-8 SQL file before any client can query the database.
-
-```sql
--- fixture.sql
-CREATE TABLE items (id INT PRIMARY KEY, units INT);
-INSERT INTO items VALUES (7, 12);
-```
-
-```js
-import { MyLiteDBContainer } from "mylitedb/testing";
-
-const server = await new MyLiteDBContainer("8.4")
-  .withDatabase("shop")
-  .withInitScript(new URL("./fixture.sql", import.meta.url))
-  .start();
+const MyLiteDB = await initMyLiteDB();
+const response = await fetch('./stock.sql');
+if (!response.ok) throw new Error(`HTTP ${response.status}`);
+const db = new MyLiteDB();
 try {
-  const pool = await server.createPool({ connectionLimit: 4 });
-  const [rows] = await pool.execute("SELECT units FROM items WHERE id = ?", [7]);
-  console.log(rows[0].units); // 12
+  db.exec(await response.text());
+  console.log(db.query('SELECT qty FROM stock WHERE sku = ?', ['pen']).rows);
+  // [{ qty: 5 }]
 } finally {
-  await server.stop(); // closes managed pools too
+  db.close();
 }
 ```
 
-Pass `server.getConnectionUri()` to a client that accepts a MySQL URI, or use `server.getHost()` and `server.getMappedPort(3306)`. Keep the URI private because it includes the generated password. The helper implements selected MySQL container methods. Suites that create Docker networks or coordinate other services still need an adapter.
-
-### Wait for replication
-
-Pause a replica, write on the primary and verify the replica catches up before promotion.
-
-```js
-import assert from "node:assert/strict";
-import { withCluster } from "mylitedb/testing";
-
-await withCluster(async (cluster) => {
-  const { primary, replicas: [replica] } = cluster;
-  await primary.query("CREATE TABLE items (id INT PRIMARY KEY)");
-  await replica.stopReplication();
-  await primary.query("INSERT INTO items VALUES (7)");
-  assert.deepEqual(await replica.query("SELECT * FROM items"), []);
-  await replica.startReplication();
-  await cluster.waitForReplication();
-  assert.deepEqual(await replica.query("SELECT * FROM items"), [{ id: 7 }]);
-  await cluster.promote(0);
-  assert.equal(cluster.primary, replica);
-}, { version: "8.4", replicas: 2 });
-```
-
-### Test a primary failure
-
-Keep a replica behind, verify that promotion fails, then recover and switch writers. You can run this in a Jest or Vitest test with the imports from the previous example.
-
-```js
-await withCluster(async (cluster) => {
-  const oldPrimary = cluster.primary;
-  const [standby] = cluster.replicas;
-  await standby.partition();
-  await oldPrimary.query("CREATE TABLE inventory (id INT PRIMARY KEY)");
-  await assert.rejects(cluster.promote(0));
-  await standby.heal();
-  await cluster.waitForReplication();
-
-  await oldPrimary.crash();
-  await cluster.promote(0);
-  await cluster.primary.query("INSERT INTO inventory VALUES (1)");
-  await oldPrimary.restart();
-  await cluster.waitForReplication();
-  assert.deepEqual(await oldPrimary.query("SELECT * FROM inventory"), [{ id: 1 }]);
-});
-```
-
-`partition()` interrupts replication traffic while leaving SQL connections available for assertions. `crash()` closes the node's client connections and discards open transactions. Both nodes live in one process, which retains committed data for restart.
-
-You can also [connect independently started servers by SQL](GUIDE.md#replication-between-test-servers) within one Node process. Give each server an alias for `SOURCE_HOST` and use its loopback `connectionOptions` for client connections.
-
-The helpers stop their servers even when the callback throws. For suite hooks, use the [server and cluster API](GUIDE.md#tcp-test-servers). Replication uses an in-memory log of committed snapshots. The server can [stream table changes and committed rows](GUIDE.md#exporting-committed-row-events) to a local MySQL replica or `mysqlbinlog` with `binlog: true`. Replicas can resume by GTID or file position. Row capture includes decimals, fractional timestamps, binary data and JSON documents. The stream also includes supported view, routine and trigger definitions. Account export requires `binlogAccounts: true` and includes sensitive password verifiers. Use it only with disposable test credentials. Use [applyBinlog](GUIDE.md#importing-a-closed-mysql-row-log) to import a closed MySQL row log into matching fixtures. For a running MySQL source, [pull or follow row changes](GUIDE.md#following-a-running-mysql-source) by file position or GTID set, including tagged transactions. A [named checkpoint](GUIDE.md#saving-a-checkpoint-on-the-target) resumes imports after a simulated target restart. Use [preserveGtid](GUIDE.md#relaying-source-gtids) to forward tagged and untagged source transactions to downstream replicas. Opt into [additive migrations](GUIDE.md#replaying-additive-migrations) with `ddlSchema`. Use real MySQL for durable relay logs, crash recovery and network partitions.
-
-## Performance
-
-How much does it cost to branch a populated database and write one row?
-
-| Rows in the original table | Create a fork | First insert into a fork |
-| ---: | ---: | ---: |
-| 0 | 0.921 µs | 38.272 µs |
-| 1,000 | 0.593 µs | 32.275 µs |
-| 100,000 | 0.532 µs | 30.657 µs |
-
-Run `node bench.mjs` from the checkout. The [benchmark](bench.mjs) measures 11 batches of 500 operations per table size, including the JavaScript binding. It excludes initialization, seeding and cleanup. The table shows the median of three run medians for rc.5 on Node.js 26.3.1, Linux x86-64. Smaller tables run first, so warmup affects the comparison.
-
-The [raw timings](docs/benchmarks.md) include the previous release on the same host. Host load varied. These measurements describe fixture isolation and the first write only.
-
-### Local rc.8 server measurements
-
-Prepared primary-key reads per second on Linux x64 using mysql2. The pool column measures four concurrent TCP clients. The other throughput columns use one client each. Compare the Unix columns for the same transport.
-
-| Profile | Server ready | Pair ready | Server RSS | TCP | TCP pool | Unix | MySQL Unix | MySQL RSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8.4 | 9.08 ms | 20.66 ms | 7.5 MiB | 2,299 | 7,764 | 5,838 | 10,352 | 491.2 MiB |
-| 9.7 | 8.86 ms | 22.72 ms | 9.4 MiB | 2,355 | 7,028 | 5,257 | 9,384 | 495.7 MiB |
-| 26.7 | 9.30 ms | 19.85 ms | 9.2 MiB | 2,300 | 8,187 | 6,314 | 12,169 | 497.6 MiB |
-| 26.10 | 8.45 ms | 21.26 ms | 9.4 MiB | 2,571 | 7,942 | 6,302 | 11,619 | 495.3 MiB |
-
-Readiness includes launch, connection and a successful query on every node. RSS covers the server process after the workload. MySQL used the standalone test configuration with a 48 MiB InnoDB buffer pool and other tests had already run on it. The sample measures test environments with different storage and durability behavior. See [method and raw results](docs/server-performance.md).
+For a local file selected through an `<input type="file">`, skip the fetch and use `db.exec(await file.text())` with the selected `File` object. The embedded API accepts SQL text, so your application controls file and network access.
 
 ## Compatibility
 
-The [differential suite](standalone.sh) runs statements against mylitedb and fresh standalone MySQL installations over private Unix sockets. It checks rows, affected counts, selected error numbers and SQLSTATE values. The same cases run on each server.
+The following checks ran against disposable MySQL servers. Each count covers the tested cases on that release.
 
 | Local comparison | MySQL 8.4.10 | MySQL 9.7.4 | MySQL 26.7.0 | MySQL 26.10.0 |
 | --- | ---: | ---: | ---: | ---: |
 | SQL and protocol scenarios | 1,449/1,449 | 1,449/1,449 | 1,449/1,449 | 1,449/1,449 |
 | Account, global and catalog checks | 79/79 | 79/79 | 79/79 | 79/79 |
-| [Prepared GTID and application checks](workload-live.mjs) | 952/952 | 952/952 | 952/952 | 952/952 |
+| [Prepared GTID and application checks](https://github.com/Lior-Altarescu/mylitedb/blob/main/workload-live.mjs) | 952/952 | 952/952 | 952/952 | 952/952 |
 | Concurrent reads, writes and lock waits | 85/85 | 85/85 | 85/85 | 85/85 |
 | Replica state, topology and rows | 58/58 | 58/58 | 58/58 | 58/58 |
 | mysql2 protocol and session checks | 51/51 | 51/51 | 51/51 | 51/51 |
 | Scalar values | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 | 10,894/10,894 |
 
-The [replication comparison](cluster-live.mjs) also ran against a source and replica on each version. It compared committed rows and server state during rollback, pause, catch-up and savepoint recovery. It also checked GTID wait timeouts, stopping immediately before and after a specified transaction, and successful execution after restart.
+For production migrations, complex locking, collation rules and replication recovery, verify your workload against the MySQL release you deploy. See the [compatibility roadmap](https://github.com/Lior-Altarescu/mylitedb/blob/main/docs/mysql-roadmap.md) and [comparison results](https://github.com/Lior-Altarescu/mylitedb/blob/main/COMPATIBILITY.md).
 
-The [client suite](integration/orm.mjs) runs CRUD through four ORMs. It applies a Prisma migration twice and checks that the second pass preserves data and leaves exactly one history record. It also covers TypeORM synchronization and migration reversal, two Drizzle migrations, Sequelize associations and schema changes, and rollback through Prisma and Sequelize.
+### Security
 
-The suite covers a finite set of behaviors. Multi-schema catalogs, gap locks, advanced stored programs, collations, named time zones and migration tools still have gaps. See [coverage and limitations](COMPATIBILITY.md#server-and-cluster-comparisons), [supported SQL](GUIDE.md#supported-sql) and [live output](live-results.txt).
+Use trusted SQL and disposable credentials. The TCP server binds to loopback with a generated password by default. [TLS](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#tls-for-local-tests) is optional. A private Unix socket relies on directory permissions. Enabling `binlogAccounts` exports password verifiers, so protect those logs as credentials.
 
-## Development
+## Performance
 
-The checkout includes compiled WebAssembly builds. Run these commands from the repository root.
+A fork shares unchanged data with its seed. Writes copy the affected tree paths. Long-lived forks can keep older data in memory. Run `node bench.mjs` to measure your workload, or see the [fork benchmarks](https://github.com/Lior-Altarescu/mylitedb/blob/main/docs/benchmarks.md) and [server measurements](https://github.com/Lior-Altarescu/mylitedb/blob/main/docs/server-performance.md).
+
+## Documentation
+
+- [Shared sessions, container setup and failover tests](https://github.com/Lior-Altarescu/mylitedb/blob/main/docs/testing-patterns.md)
+- [User guide](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md) and [supported SQL](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#supported-sql)
+- [Replication and recovery](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#replication-and-recovery)
+- [SQL fixture and migration tooling](https://github.com/Lior-Altarescu/mylitedb/blob/main/KIT.md)
+- [Release history](https://github.com/Lior-Altarescu/mylitedb/releases)
+
+## Contributing
+
+Include the smallest SQL example that reproduces the issue, the MySQL version, and the expected and actual results. Remove credentials and customer data before sharing.
+
+Run the local suites from the repository root.
 
 ```sh
-node demo.mjs
-node verify.mjs
 npm install --no-save mysql2
+npm test
 npm run test:server
 cargo test --release --locked
-node bench.mjs
 ```
 
-[Rebuild the engine](GUIDE.md#verification-and-builds) · [Run the four-server comparison](COMPATIBILITY.md#reproduce-the-release-checks) · [Test sql-ddl-kit](KIT.md)
+See [build instructions](https://github.com/Lior-Altarescu/mylitedb/blob/main/GUIDE.md#verification-and-builds) and [live MySQL comparisons](https://github.com/Lior-Altarescu/mylitedb/blob/main/COMPATIBILITY.md#reproduce-the-release-checks).
 
-## Security and distribution
+## License
 
-Use trusted SQL and synthetic data. TCP binds to 127.0.0.1 with a generated password by default. Use synthetic credentials. TCP defaults to plaintext and supports [opt-in TLS](GUIDE.md#tls-for-local-tests). The optional Unix socket accepts passwordless connections and relies on private directory permissions. Keep it accessible only to the test user. The embedded API starts no listener.
-
-Install the embedded API from [npm](https://www.npmjs.com/package/mylitedb). [GitHub Releases](https://github.com/Lior-Altarescu/mylitedb/releases) provide versioned source archives. The npm release workflow builds native binaries and WebAssembly from the tagged source and checks the packaged README before publishing.
-
-[MIT license](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.txt) · [sql-ddl-kit license](SQL-DDL-KIT-LICENSE.txt) · [Build and verify](GUIDE.md#verification-and-builds)
+[MIT](https://github.com/Lior-Altarescu/mylitedb/blob/main/LICENSE) · [Third-party notices](https://github.com/Lior-Altarescu/mylitedb/blob/main/THIRD-PARTY-NOTICES.txt) · [sql-ddl-kit license](https://github.com/Lior-Altarescu/mylitedb/blob/main/SQL-DDL-KIT-LICENSE.txt)
