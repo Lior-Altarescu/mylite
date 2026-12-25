@@ -60,6 +60,7 @@ async function makeMutualTlsFixtures() {
     "-subj", subject, "-addext", "basicConstraints=critical,CA:TRUE",
     "-keyout", target.key, "-out", target.cert,
   ], { timeout: 30000, maxBuffer: 1024 * 1024 });
+  let serial = 1;
   const issue = async (target, signer, subject, extensions) => {
     await writeFile(target.ext, extensions);
     await execFile("openssl", [
@@ -68,7 +69,7 @@ async function makeMutualTlsFixtures() {
     ], { timeout: 30000, maxBuffer: 1024 * 1024 });
     await execFile("openssl", [
       "x509", "-req", "-in", target.csr, "-CA", signer.cert,
-      "-CAkey", signer.key, "-CAcreateserial", "-days", "1",
+      "-CAkey", signer.key, "-set_serial", String(serial++), "-days", "1",
       "-extfile", target.ext, "-out", target.cert,
     ], { timeout: 30000, maxBuffer: 1024 * 1024 });
   };

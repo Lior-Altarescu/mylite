@@ -334,13 +334,17 @@ test("clusterDir keeps a lagging replica separate until explicit reseed",async t
 });
 
 test("clusterDir rejects failed topology saves and corrupted records",async t=>{
-  const {rename,writeFile}=await import("node:fs/promises");
+  const {mkdir,rename,rmdir,writeFile}=await import("node:fs/promises");
   const {join}=await import("node:path");
   const clusterDir=await clusterDirectory(t);
   const opts={executable,clusterDir};
   await withCluster(async cluster=>{
     const [primary,replica]=cluster.nodes;
-    await rename(clusterDir,clusterDir+".moved");
+    // Windows locks the parent of an open cluster. Block the atomic
+    // replacement at its destination without moving any open files.
+    const topology = join(clusterDir, "mylitedb-cluster-v1.json");
+    await rename(topology, topology + ".saved");
+    await mkdir(topology);
     try {
       await assert.rejects(cluster.promote(0),/Failed to save cluster topology/);
       await assert.rejects(replica.stopReplication(),/Failed to save cluster topology/);
@@ -348,7 +352,10 @@ test("clusterDir rejects failed topology saves and corrupted records",async t=>{
       const [status]=await replica.query("SHOW REPLICA STATUS");
       assert.equal(status.Replica_IO_Running,"Yes");
       assert.equal(status.Replica_SQL_Running,"Yes");
-    } finally {await rename(clusterDir+".moved",clusterDir);}
+    } finally {
+      await rmdir(topology);
+      await rename(topology + ".saved", topology);
+    }
     await replica.stopReplication();
   },opts);
   await writeFile(join(clusterDir,"mylitedb-cluster-v1.json"),"corrupt");
