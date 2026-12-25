@@ -16,7 +16,7 @@ Use synthetic credentials and trusted local fixtures. Account binlog export can 
 
 ## Automated npm releases
 
-The GitHub Actions workflow in `.github/workflows/publish.yml` publishes the public `mylitedb` package on a published GitHub Release. For v0.1.0-rc.9, the original tag failed the native test gate. The retry tag v0.1.0-rc.9-build.4 publishes the same npm version to next. Publishing a subsequent GitHub Release for that tag skips npm publication. Branch pushes, other tag pushes, drafts and manual workflow runs do not publish.
+The GitHub Actions workflow in `.github/workflows/publish.yml` publishes the public `mylitedb` package on a published GitHub Release. For v0.1.0-rc.9, the original tag failed the native test gate. The retry tag v0.1.0-rc.9-build.5 publishes the same npm version to next. Publishing a subsequent GitHub Release for that tag skips npm publication. Branch pushes, other tag pushes, drafts and manual workflow runs do not publish.
 
 ### One-time setup
 

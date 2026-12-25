@@ -2,7 +2,7 @@ name: Publish npm package
 
 on:
   push:
-    tags: ['v0.1.0-rc.9-build.4']
+    tags: ['v0.1.0-rc.9-build.5']
   release:
     types: [published]
   workflow_dispatch: {}
@@ -37,7 +37,7 @@ jobs:
           const { RELEASE_TAG, PRERELEASE, GITHUB_EVENT_NAME } = process.env;
           const preview = version.includes('-');
           if (name !== 'mylitedb') throw Error('Unexpected package name');
-          if (GITHUB_EVENT_NAME === 'push' && (RELEASE_TAG !== 'v0.1.0-rc.9-build.4' || RELEASE_TAG !== 'v' + version + '-build.4'))
+          if (GITHUB_EVENT_NAME === 'push' && (RELEASE_TAG !== 'v0.1.0-rc.9-build.5' || RELEASE_TAG !== 'v' + version + '-build.5'))
             throw Error('Unexpected prerelease tag');
           if (GITHUB_EVENT_NAME === 'release') {
             if (RELEASE_TAG !== 'v' + version) throw Error('Tag must match v' + version);
@@ -166,7 +166,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: (github.event_name == 'release' && github.event.release.tag_name != 'v0.1.0-rc.9') || (github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0-rc.9-build.4')
+    if: (github.event_name == 'release' && github.event.release.tag_name != 'v0.1.0-rc.9') || (github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0-rc.9-build.5')
     needs: [version, package]
     runs-on: ubuntu-latest
     permissions:
@@ -182,7 +182,12 @@ jobs:
       - name: Publish with npm trusted publishing
         env:
           CHANNEL: ${{ needs.version.outputs.channel }}
-        run: npm publish mylitedb-*.tgz --ignore-scripts --access public --tag "$CHANNEL" --registry=https://registry.npmjs.org/
+        shell: bash
+        run: |
+          if ! npm publish mylitedb-*.tgz --ignore-scripts --access public --tag "$CHANNEL" --registry=https://registry.npmjs.org/ 2>&1 | tee "$RUNNER_TEMP/npm-publish.log"; then
+            grep -Eo '^npm error code [A-Z0-9_]+' "$RUNNER_TEMP/npm-publish.log" | sed 's/^/::error::/' || true
+            exit 1
+          fi
 
   sync-readme:
     needs: publish
@@ -202,7 +207,7 @@ jobs:
           BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           VERSION="${TAG#v}"
-          node .github/scripts/release-readme.mjs "${VERSION%-build.4}"
+          node .github/scripts/release-readme.mjs "${VERSION%-build.5}"
           if git diff --quiet -- README.md; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
