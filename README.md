@@ -16,11 +16,11 @@ If you only need SQL, run the same Rust engine inside Node.js or a browser with 
 
 ## See it in action
 
-One test sells two pens. The other test and the original fixture still have five.
+MyLiteDB is an embedded, MySQL-compatible database for Node.js and browsers. See how to run SQL in memory, connect with `mysql2`, isolate parallel tests, and promote a local replica.
 
-[![Animated demo showing stock starting at five pens in both forks. Test A sells two, leaving three there and five in the seed and test B.](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/docs/assets/fork.gif)](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/examples/fork.mp4)
+[![MyLiteDB in 40 seconds. Animated code shows an embedded database, a TCP connection, independent test copies, and replica promotion.](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/docs/assets/mylitedb.gif)](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/examples/mylitedb.mp4)
 
-[Download the 13-second MP4](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/examples/fork.mp4) · [View the example code](https://github.com/Lior-Altarescu/mylitedb/blob/main/examples/fork.mjs) · [Read the test](#test-with-a-reusable-fixture)
+[Download the 40-second video with sound (1080p MP4)](https://raw.githubusercontent.com/Lior-Altarescu/mylitedb/main/examples/mylitedb.mp4) · [Try the examples](#usage) · [View the isolation test](https://github.com/Lior-Altarescu/mylitedb/blob/main/examples/fork.mjs)
 
 ## Table of contents
 
