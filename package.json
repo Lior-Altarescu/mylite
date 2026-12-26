@@ -1,6 +1,6 @@
 {
   "name": "mylitedb",
-  "version": "0.1.0-rc.9",
+  "version": "0.1.0-rc.10",
   "license": "MIT",
   "description": "In-memory Rust database for testing a subset of MySQL SQL in Node and browsers",
   "exports": {
@@ -84,7 +84,7 @@
   ],
   "publishConfig": {
     "access": "public",
-    "tag": "next",
+    "tag": "latest",
     "registry": "https://registry.npmjs.org/"
   },
   "types": "./index.d.mts",

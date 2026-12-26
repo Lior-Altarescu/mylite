@@ -102,7 +102,7 @@ Use only with trusted local tests. The Unix directory permissions control access
 
 ## TCP test servers
 
-Run `npm install -D mylitedb@0.1.0-rc.9 mysql2` for this release. Use `mylitedb@latest` or `mylitedb@next` to follow an npm channel. These entry points run in Node. Native builds are included for Linux and macOS on x64 and arm64, plus Windows x64. The integration suite ran on Linux x64, native Windows x64, and Linux ARM64 under QEMU. Both macOS binaries were cross-compiled and still need a macOS runtime check. To build locally, run `cargo build --release --locked --manifest-path wire/Cargo.toml` and pass the output path as `executable`.
+Run `npm install -D mylitedb@0.1.0-rc.10 mysql2` for this release. Use `mylitedb@latest` or `mylitedb@next` to follow an npm channel. These entry points run in Node. Native builds are included for Linux and macOS on x64 and arm64, plus Windows x64. The integration suite ran on Linux x64, native Windows x64, and Linux ARM64 under QEMU. Both macOS binaries were cross-compiled and still need a macOS runtime check. To build locally, run `cargo build --release --locked --manifest-path wire/Cargo.toml` and pass the output path as `executable`.
 
 ```js
 import { MyLiteDBServer } from "mylitedb/server";

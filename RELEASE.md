@@ -1,22 +1,22 @@
-# mylitedb v0.1.0-rc.9
+# mylitedb v0.1.0-rc.10
 
-This prerelease targets MySQL 8.4 and newer integration tests. Install the exact version for reproducible fixtures.
+This documentation release adds a 40-second walkthrough and runnable examples. The database engine is unchanged from rc.9. This prerelease targets MySQL 8.4 and newer integration tests. Install the exact version for reproducible fixtures.
 
 ```sh
-npm install --save-dev --save-exact mylitedb@0.1.0-rc.9 mysql2
+npm install --save-dev --save-exact mylitedb@0.1.0-rc.10 mysql2
 ```
 
 - Use INTERSECT and EXCEPT with DISTINCT or ALL, grouped ADD COLUMN migrations, invisible columns and prefix indexes.
 - Test default roles, account management privileges, TLS and single-byte character set conversions.
 - Stop replica SQL threads at GTID boundaries, replay ENUM and SET row events and follow additive schema changes.
 
-Local comparisons matched 1,449 SQL and protocol scenarios and 58 replication observations on each of MySQL 8.4.10, 9.7.4, 26.7.0 and 26.10.0. See the [roadmap](https://github.com/Lior-Altarescu/mylitedb/blob/v0.1.0-rc.9/docs/mysql-roadmap.md) for remaining limitations, including multi-source replication and InnoDB locking.
+Local comparisons matched 1,449 SQL and protocol scenarios and 58 replication observations on each of MySQL 8.4.10, 9.7.4, 26.7.0 and 26.10.0. See the [roadmap](https://github.com/Lior-Altarescu/mylitedb/blob/v0.1.0-rc.10/docs/mysql-roadmap.md) for remaining limitations, including multi-source replication and InnoDB locking.
 
 Use synthetic credentials and trusted local fixtures. Account binlog export can include password verifiers.
 
 ## Automated npm releases
 
-The GitHub Actions workflow in `.github/workflows/publish.yml` publishes the public `mylitedb` package on a published GitHub Release. For v0.1.0-rc.9, the original tag failed the native test gate. The retry tag v0.1.0-rc.9-build.5 publishes the same npm version to next. Publishing a subsequent GitHub Release for that tag skips npm publication. Branch pushes, other tag pushes, drafts and manual workflow runs do not publish.
+The GitHub Actions workflow in `.github/workflows/publish.yml` publishes the public `mylitedb` package on a published GitHub Release. The v0.1.0-rc.10 tag push publishes directly to `latest` so the default npm page includes the walkthrough. Later GitHub Releases for rc.9 and rc.10 skip npm publication. Branch pushes, other tag pushes, drafts and manual workflow runs do not publish.
 
 ### One-time setup
 

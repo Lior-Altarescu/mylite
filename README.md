@@ -1,6 +1,6 @@
 # MyLiteDB — In-memory MySQL for tests
 
-[![npm next](https://img.shields.io/npm/v/mylitedb/next?label=npm%20next)](https://www.npmjs.com/package/mylitedb?activeTab=versions)
+[![npm latest](https://img.shields.io/npm/v/mylitedb/latest?label=npm%20latest)](https://www.npmjs.com/package/mylitedb?activeTab=versions)
 [![npm downloads](https://img.shields.io/npm/dm/mylitedb)](https://www.npmjs.com/package/mylitedb)
 [![MySQL comparisons](https://github.com/Lior-Altarescu/mylitedb/actions/workflows/differential.yml/badge.svg)](https://github.com/Lior-Altarescu/mylitedb/actions/workflows/differential.yml)
 [![TypeScript](https://img.shields.io/badge/TypeScript-types_included-3178c6)](https://github.com/Lior-Altarescu/mylitedb/blob/main/index.d.mts)
@@ -10,7 +10,7 @@ Start a temporary database from Node.js, connect your application with `mysql2`,
 
 If you only need SQL, run the same Rust engine inside Node.js or a browser with WebAssembly. Load your fixtures once and call `fork()` to give each test an independent copy.
 
-> **[mylitedb 0.1.0-rc.9](https://github.com/Lior-Altarescu/mylitedb/tree/v0.1.0-rc.9)** · npm `next`
+> **[mylitedb 0.1.0-rc.10](https://github.com/Lior-Altarescu/mylitedb/tree/v0.1.0-rc.10)** · npm `latest`
 >
 > MyLiteDB implements a subset of MySQL 8.4 and newer. Keep real MySQL tests for [behaviors your application depends on](#compatibility).
 
@@ -43,13 +43,13 @@ MyLiteDB is an embedded, MySQL-compatible database for Node.js and browsers. See
 For a local MySQL-compatible server, install MyLiteDB and its optional Node.js driver together.
 
 ```sh
-npm install --save-dev mylitedb@0.1.0-rc.9 mysql2
+npm install --save-dev mylitedb@0.1.0-rc.10 mysql2
 ```
 
 For embedded tests or browser projects, install just MyLiteDB.
 
 ```sh
-npm install --save-dev --save-exact mylitedb@0.1.0-rc.9
+npm install --save-dev --save-exact mylitedb@0.1.0-rc.10
 ```
 
 Use `mylitedb@next` to follow prereleases. The examples below use ES modules and top-level `await`. Save each example in its own `.mjs` file.

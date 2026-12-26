@@ -2,7 +2,7 @@ name: Publish npm package
 
 on:
   push:
-    tags: ['v0.1.0-rc.9-build.5']
+    tags: ['v0.1.0-rc.10']
   release:
     types: [published]
   workflow_dispatch: {}
@@ -37,14 +37,14 @@ jobs:
           const { RELEASE_TAG, PRERELEASE, GITHUB_EVENT_NAME } = process.env;
           const preview = version.includes('-');
           if (name !== 'mylitedb') throw Error('Unexpected package name');
-          if (GITHUB_EVENT_NAME === 'push' && (RELEASE_TAG !== 'v0.1.0-rc.9-build.5' || RELEASE_TAG !== 'v' + version + '-build.5'))
+          if (GITHUB_EVENT_NAME === 'push' && (RELEASE_TAG !== 'v0.1.0-rc.10' || RELEASE_TAG !== 'v' + version))
             throw Error('Unexpected prerelease tag');
           if (GITHUB_EVENT_NAME === 'release') {
             if (RELEASE_TAG !== 'v' + version) throw Error('Tag must match v' + version);
             if (PRERELEASE !== String(preview)) throw Error('Release type must match the version');
           }
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT,
-            'channel=' + (preview ? 'next' : 'latest') + '\n');
+            'channel=' + (preview && version !== '0.1.0-rc.10' ? 'next' : 'latest') + '\n');
           JS
 
   native:
@@ -166,7 +166,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: (github.event_name == 'release' && github.event.release.tag_name != 'v0.1.0-rc.9') || (github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0-rc.9-build.5')
+    if: (github.event_name == 'release' && github.event.release.tag_name != 'v0.1.0-rc.9' && github.event.release.tag_name != 'v0.1.0-rc.10') || (github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0-rc.10')
     needs: [version, package]
     runs-on: ubuntu-latest
     permissions:
@@ -207,7 +207,7 @@ jobs:
           BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           VERSION="${TAG#v}"
-          node .github/scripts/release-readme.mjs "${VERSION%-build.5}"
+          node .github/scripts/release-readme.mjs "$VERSION"
           if git diff --quiet -- README.md; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
